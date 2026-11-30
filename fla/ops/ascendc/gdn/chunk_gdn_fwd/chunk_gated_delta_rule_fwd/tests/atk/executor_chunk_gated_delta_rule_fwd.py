@@ -177,6 +177,9 @@ def run_npu(role: str, inputs, case: GdnCase):
         cu_seqlens=cu_values,
         chunk_indices=chunk_indices,
         scale=case.scale,
+        # 转发 use_exp2：DUT 的 g_cumsum/decay 域随之与 benchmark 的
+        # log2 绕行（attr=True）或自然域（attr=False）逐位对齐。
+        use_exp2=case.use_exp2,
         # This suite compares g_cumsum and A. Those stay on with recompute
         # enabled. q_hat follows the same switch and is not compared here.
         disable_recompute=True,
