@@ -9,6 +9,11 @@
 
 不指定任何 compare 选项时保持默认的 DUT+CPU 轻量模式。Prepare → FwdH → FwdO 拼接只在显式指定 `--compare-chain` 时运行。
 
+## ATK 测试
+
+`atk/` 目录保存 ATK 泛化用例资产：生成器（250 条 bf16 profile）、执行器、三路角色合同
+（CPU 双标杆）与 yaml，用法见 [atk/README.md](atk/README.md)。
+
 ## 环境
 
 需要：

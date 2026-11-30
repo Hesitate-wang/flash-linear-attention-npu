@@ -1,0 +1,66 @@
+# chunk_gated_delta_rule_fwd 的 ATK 测试资产
+
+本目录是从 `work_tool/FLA_ATK/chunk_gated_delta_rule_fwd/` 同步过来的 chunk64 融合入口 ATK 资产，
+随算子仓库一起提交，便于在算子目录内生成与执行泛化用例。
+
+| 文件 | 作用 |
+|---|---|
+| `chunk_gated_delta_rule_fwd.yaml` | ATK 用例声明（`generate: generator_chunk_gated_delta_rule_fwd`） |
+| `gen_chunk_gated_delta_rule_fwd.py` | 生成器，注册名 `generator_chunk_gated_delta_rule_fwd` |
+| `executor_chunk_gated_delta_rule_fwd.py` | ATK 执行器（`executor_chunk_gated_delta_rule_fwd`） |
+| `atk_role_contract.py` | 三路角色合同（CPU 双标杆） |
+| `gdn_reference.py` | CPU 参考实现（FP64 / 同精度两种内部精度） |
+| `smoke.json` | 三条最小烟测用例（旧 11 项输入契约） |
+
+## 契约
+
+- 输入只支持 **bf16**（`sparse_tiling.cpp` 与 ACLNN `UsePreparePath` 都强制 `DT_BF16`）；
+  yaml 与生成器均只声明/生成 bf16。
+- 三路角色：
+  - `dut`：NPU 节点 `npu_dut`（或 `phase6`），运行融合算子；
+  - `benchmark`：CPU，`is_benchmark_task=True`，FP64 参考；
+  - `golden`：CPU，`is_benchmark_task=False`，NPU 同精度的 CPU 实现（FP32 内部）。
+
+## 生成
+
+```bash
+python3 gen_chunk_gated_delta_rule_fwd.py --summary          # 250 条，打印分布
+GEN_CASES_DTYPE_NUMBERS=250 \
+  atk case -f ./chunk_gated_delta_rule_fwd.yaml \
+    -p ./gen_chunk_gated_delta_rule_fwd.py -dt 250 -en 0 -s 20260813
+```
+
+生成器冻结 250 条 profile：4 layout × 5 scenario × chunk 64/128 × V 128/256 × 定长/变长 ×
+状态与精度开关；其中 id 96–99 与 221–224 是 `state_initial_only` + `state_v_first=true` +
+`use_exp2=true` + `use_qk_l2norm_in_kernel=false` + `T=3`（`cu_seqlens=[0,1,2,3]`）的复现形态。
+
+`--inputs legacy` 只输出 yaml 声明的 11 项，供旧执行器使用；默认输出 21 项。
+
+## 执行
+
+```bash
+# 生成后把 JSON 放到执行阶段读取的位置
+cp result/chunk_gated_delta_rule_fwd/json/all_chunk_gated_delta_rule_fwd.json \
+   ./atk_chunk_gated_delta_rule_fwd.json
+
+atk node --name npu_dut --backend npu --devices 0 --output_path ./atk_output \
+    node --name cpu_reference --backend cpu --output_path ./atk_output \
+    task -c ./atk_chunk_gated_delta_rule_fwd.json --task accuracy --bm_device cpu \
+    -p ./executor_chunk_gated_delta_rule_fwd.py -s 0 -e 250
+```
+
+日志中应出现三行角色：
+
+```
+[gdn-double-atk] case=N role=benchmark target=cpu_fp64_reference
+[gdn-double-atk] case=N role=golden    target=cpu_same_precision_reference
+[gdn-double-atk] case=N role=dut       target=chunk_gated_delta_rule_fwd node=npu_dut
+```
+
+也可以继续使用 `work_tool/FLA_ATK/run_test_cpu.sh`，它按同样的 node 配置调用 ATK。
+
+## 与 lightweight 测试的关系
+
+- `tests/lightweight_gdn_fwd.py`：算子自带的自测脚本，包含 CPU golden、NPU 拼接对照与
+  中间量 dump，不依赖 ATK；
+- 本目录：ATK 泛化用例与双标杆执行器，用于交付方框架下的精度判定。
