@@ -5,7 +5,7 @@ name: chunk_gated_delta_rule_fwd
 aclnn_name: ChunkGatedDeltaRuleFwd
 generate: generator_chunk_gated_delta_rule_fwd
 # 冻结矩阵由 ATK 26.7.8 生成；仓内执行环境按顶层 README 要求使用 ATK >= 26.8.8。
-dtype_numbers: 250
+dtype_numbers: 255
 extra_numbers: 0
 standard:
   acc:
@@ -59,7 +59,7 @@ inputs:
       dim_numbers:
         values: [4]
       dim_values:
-        values: [[1, 4], [1, 8], [1, 2048], [128, 256]]
+        values: [[1, 4], [1, 8], [1, 2048], [128, 128]]
   - name: g
     type: tensor
     required: true
@@ -107,7 +107,7 @@ inputs:
       values: [int]
     ranges:
       valid:
-        values: [64, 128]
+        values: [64]
       invalid:
         values: []
   - name: is_varlen

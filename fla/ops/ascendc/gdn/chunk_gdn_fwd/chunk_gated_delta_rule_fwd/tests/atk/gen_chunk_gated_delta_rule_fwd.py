@@ -49,8 +49,8 @@ K_DIM = 128
 SCALE = 1.0 / math.sqrt(K_DIM)
 
 DTYPES = ("bf16",)
-# 单 dtype 下用两组不同参数的 profile 撑满 yaml 的 dtype_numbers=250。
-PROFILE_GROUPS = 2
+# 单 dtype、单 (chunk,V) 下用多组不同参数的 profile 撑满矩阵。
+PROFILE_GROUPS = 3
 LAYOUTS = ("BNSD", "BSND", "NTD", "TND")
 SCENARIOS = (
     "dense",
@@ -59,8 +59,8 @@ SCENARIOS = (
     "state_initial_only",
     "state_zero_final",
 )
-# (chunk_size, V)。V256 只支持 chunk128；V128 两种 chunk 都覆盖。
-CHUNK_V_SLOTS = ((64, 128), (128, 128), (128, 256))
+# 本分支的 sparse key64 路径只支持 chunk_size=64、V=128。
+CHUNK_V_SLOTS = ((64, 128),)
 HEAD_PROFILES = (
     (1, 1),
     (1, 2),
@@ -216,12 +216,10 @@ def _validate_spec(spec: dict) -> None:
         raise ValueError(f"unsupported layout: {spec['layout']}")
     if spec["scenario"] not in SCENARIOS:
         raise ValueError(f"unsupported scenario: {spec['scenario']}")
-    if spec["chunk_size"] not in (64, 128):
+    if spec["chunk_size"] != 64:
         raise ValueError(f"unsupported chunk_size: {spec['chunk_size']}")
-    if spec["V"] not in (128, 256):
+    if spec["V"] != 128:
         raise ValueError(f"unsupported V: {spec['V']}")
-    if spec["V"] == 256 and spec["chunk_size"] != 128:
-        raise ValueError("V=256 requires chunk_size=128")
     if not 0 < spec["HK"] <= spec["HV"]:
         raise ValueError(f"invalid head relation: Hk={spec['HK']}, Hv={spec['HV']}")
     if spec["HV"] % spec["HK"] != 0:
@@ -278,7 +276,7 @@ def _build_core(dtype: str, group: int = 0) -> list[dict]:
                     ordinal=ordinal,
                 )
             )
-    assert len(profiles) == 60
+    assert len(profiles) == 20
     return profiles
 
 
@@ -352,7 +350,7 @@ def _build_state(dtype: str, group: int = 0) -> list[dict]:
                         HV=4,
                         T=(65, 129)[ordinal % 2],
                         V=128,
-                        chunk_size=(64, 128)[ordinal % 2],
+                        chunk_size=64,
                         is_varlen=False,
                         cu=None,
                         seed=SEED_BASE + 200 + group * 1000 + ordinal,
@@ -427,7 +425,7 @@ def _build_switch(dtype: str, group: int = 0) -> list[dict]:
                     HV=8,
                     T=total_t,
                     V=128,
-                    chunk_size=(64, 128)[ordinal % 2],
+                    chunk_size=64,
                     is_varlen=is_varlen,
                     cu=cu,
                     seed=SEED_BASE + 300 + group * 1000 + ordinal,
@@ -474,7 +472,7 @@ def _build_heads(dtype: str, group: int = 0) -> list[dict]:
     profiles = []
     for ordinal, (hk, hv) in enumerate(HEAD_PROFILES[:10]):
         v_dim = 128
-        chunk_size = (64, 128)[ordinal % 2]
+        chunk_size = 64
         scenario = SCENARIOS[ordinal % len(SCENARIOS)]
         if ordinal % 5 == 0 and scenario == "dense":
             scenario = "varlen"
@@ -515,14 +513,14 @@ def _build_profiles() -> list[dict]:
                 + _build_switch(dtype, group)
                 + _build_heads(dtype, group)
             )
-            assert len(group_profiles) == 125, (dtype, group, len(group_profiles))
+            assert len(group_profiles) == 85, (dtype, group, len(group_profiles))
             for profile in group_profiles:
                 if group:
                     profile["label"] = f"g{group}_{profile['label']}"
                 _validate_spec(profile)
                 profile["case_key"] = f"{dtype}_{profile['label']}"
             profiles.extend(group_profiles)
-    assert len(profiles) == 250
+    assert len(profiles) == 255
     keys = [profile["case_key"] for profile in profiles]
     assert len(set(keys)) == len(keys), "case keys must be unique"
     _validate_coverage(profiles)
@@ -530,15 +528,15 @@ def _build_profiles() -> list[dict]:
 
 
 def _validate_coverage(profiles: list[dict]) -> None:
-    if len(profiles) != 250:
-        raise AssertionError(f"expected 250 profiles, got {len(profiles)}")
+    if len(profiles) != 255:
+        raise AssertionError(f"expected 255 profiles, got {len(profiles)}")
     if {profile["dtype"] for profile in profiles} != {"bf16"}:
         raise AssertionError("only bf16 is supported by the chunk64 kernel")
     for key, expected in (
         ("layout", set(LAYOUTS)),
         ("scenario", set(SCENARIOS)),
-        ("chunk_size", {64, 128}),
-        ("V", {128, 256}),
+        ("chunk_size", {64}),
+        ("V", {128}),
         ("is_varlen", {False, True}),
         ("state_v_first", {False, True}),
         ("output_final_state", {False, True}),
