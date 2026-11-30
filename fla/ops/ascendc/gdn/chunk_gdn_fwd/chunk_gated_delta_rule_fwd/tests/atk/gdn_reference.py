@@ -163,12 +163,19 @@ def mask_a_contract(a: torch.Tensor, case: GdnCase) -> torch.Tensor:
     return masked
 
 
+def _low_precision_matmul(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    """按 NPU 计算过程对齐：bf16 操作数 + FP32 累加。"""
+
+    return lhs.to(torch.bfloat16).float() @ rhs.to(torch.bfloat16).float()
+
+
 def _compute_cumsum_and_a(
     k: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
     case: GdnCase,
     compute_dtype: torch.dtype = torch.float64,
+    low_precision: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     k_compute = k.to(compute_dtype)
     g_compute = g.to(compute_dtype)
@@ -193,7 +200,11 @@ def _compute_cumsum_and_a(
             )
             g_cumsum[batch_index, begin:end, value_head] = gate
             key = k_compute[batch_index, key_head, begin:end]
-            score = key @ key.transpose(0, 1)
+            score = (
+                _low_precision_matmul(key, key.transpose(0, 1))
+                if low_precision
+                else key @ key.transpose(0, 1)
+            )
             gate_scale = torch.exp(gate[:, None] - gate[None, :])
             raw = score * gate_scale * beta_compute[
                 batch_index, begin:end, value_head
@@ -214,6 +225,7 @@ def _compute_recurrent_outputs(
     initial_state: Optional[torch.Tensor],
     case: GdnCase,
     compute_dtype: torch.dtype = torch.float64,
+    low_precision: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     q_compute = q.to(compute_dtype)
     k_compute = k.to(compute_dtype)
@@ -242,10 +254,25 @@ def _compute_recurrent_outputs(
             for token in range(begin, end):
                 state = state * torch.exp(g_compute[batch_index, token, value_head])
                 key = k_compute[batch_index, key_head, token]
-                delta = v_compute[batch_index, value_head, token] - key @ state
+                key_state = (
+                    _low_precision_matmul(key.unsqueeze(0), state).squeeze(0)
+                    if low_precision
+                    else key @ state
+                )
+                delta = v_compute[batch_index, value_head, token] - key_state
                 delta = delta * beta_compute[batch_index, token, value_head]
-                state = state + torch.outer(key, delta)
-                value = (q_compute[batch_index, key_head, token] @ state) * case.scale
+                if low_precision:
+                    state = state + _low_precision_matmul(
+                        key.unsqueeze(1), delta.unsqueeze(0)
+                    )
+                    value = _low_precision_matmul(
+                        q_compute[batch_index, key_head, token].unsqueeze(0), state
+                    ).squeeze(0) * case.scale
+                else:
+                    state = state + torch.outer(key, delta)
+                    value = (
+                        q_compute[batch_index, key_head, token] @ state
+                    ) * case.scale
                 output[batch_index, value_head, token] = value
             final_state[sequence, value_head] = state
 
@@ -264,21 +291,23 @@ def run_golden_reference(
 ):
     """返回与融合算子同序的 3/4 个逻辑输出。
 
-    high_precision=True  : golden，FP64 内部计算 + FP64 输出（比较基准）；
-    high_precision=False : benchmark，FP32 内部计算，输出契约 dtype，
-                           由执行器 up-cast 到 FP64 后再比较。
+    high_precision=True  : golden，FP64 内部计算 + FP64 输出；
+    high_precision=False : benchmark，bf16 操作数 + FP32 累加（对齐 NPU），
+                           输出算子契约 dtype。
     """
 
     compute_dtype = torch.float64 if high_precision else torch.float32
+    low_precision = not high_precision
     validate_inputs(q, k, v, g, beta, case)
     initial_state = deterministic_initial_state(case)
     output, final_state = _compute_recurrent_outputs(
-        q, k, v, g, beta, initial_state, case, compute_dtype
+        q, k, v, g, beta, initial_state, case, compute_dtype, low_precision
     )
-    g_cumsum, a = _compute_cumsum_and_a(k, g, beta, case, compute_dtype)
+    g_cumsum, a = _compute_cumsum_and_a(k, g, beta, case, compute_dtype, low_precision)
     a = mask_a_contract(a, case)
-    # golden 保持 FP64 输出，作为比较基准；benchmark 输出算子契约 dtype，
-    # 由执行器在返回前统一 up-cast 到 FP64，避免 down-cast 引入误差。
+    # golden：输入与算子一致，计算与输出全程 FP64；
+    # benchmark：按 NPU 计算过程对齐（bf16 操作数 + FP32 累加），
+    # 输出算子契约 dtype，由执行器 up-cast 后与 golden 比较。
     if not high_precision:
         output = output.to(public_dtype)
         final_state = final_state.float()

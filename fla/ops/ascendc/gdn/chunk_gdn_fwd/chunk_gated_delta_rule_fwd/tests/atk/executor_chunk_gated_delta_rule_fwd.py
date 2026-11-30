@@ -276,9 +276,8 @@ class FunctionApi(BaseApi):
                 output = mask_a_contract(output, self._case)
             if not bool(torch.isfinite(output.float()).all()):
                 raise RuntimeError(f"output[{index}] 包含 NaN/Inf")
-            # 三路比较统一 up-cast 到 FP64：golden 本就是 FP64，
-            # benchmark/dut 由此对齐 dtype，不产生 down-cast 误差。
-            normalized.append(output.contiguous().to(torch.float64))
+            # 保持各角色的原始输出格式，ATK 在比较侧自行处理 dtype 转换。
+            normalized.append(output.contiguous())
         return normalized[0] if len(normalized) == 1 else tuple(normalized)
 
     def export_custom_data(self, *_args, **_kwargs):
