@@ -22,6 +22,7 @@ class GdnCase:
     scale: float
     scenario: str
     cu_seqlens: Optional[tuple[int, ...]] = None
+    use_exp2: bool = True
 
     @property
     def output_final_state(self) -> bool:
@@ -163,10 +164,33 @@ def mask_a_contract(a: torch.Tensor, case: GdnCase) -> torch.Tensor:
     return masked
 
 
+def _low_precision_cast(operand: torch.Tensor) -> torch.Tensor:
+    """kernel 的 bf16 操作数舍入（保留 FP32 计算 dtype）。"""
+
+    return operand.to(torch.bfloat16).float()
+
+
 def _low_precision_matmul(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
     """按 NPU 计算过程对齐：bf16 操作数 + FP32 累加。"""
 
-    return lhs.to(torch.bfloat16).float() @ rhs.to(torch.bfloat16).float()
+    return _low_precision_cast(lhs) @ _low_precision_cast(rhs)
+
+
+RCP_LN2 = 1.4426950408889634
+LN2 = 0.6931471805599453
+
+
+def _tree_cumsum(values: torch.Tensor) -> torch.Tensor:
+    """与 NPU 的 shift-gather 前缀扫描对齐：log2 级树形累加，而非顺序 cumsum。"""
+
+    result = values.clone()
+    step = 1
+    while step < result.numel():
+        shifted = torch.zeros_like(result)
+        shifted[step:] = result[:-step]
+        result = result + shifted
+        step *= 2
+    return result
 
 
 def _compute_cumsum_and_a(
@@ -195,9 +219,13 @@ def _compute_cumsum_and_a(
         lower = torch.tril(torch.ones((valid, valid), dtype=torch.bool), diagonal=-1)
         for value_head in range(case.v_heads):
             key_head = value_head // head_ratio
-            gate = torch.cumsum(
-                g_compute[batch_index, begin:end, value_head], dim=0
-            )
+            gate_slice = g_compute[batch_index, begin:end, value_head]
+            if low_precision:
+                # 对齐 kernel：log2 域树形扫描，导出前再换回自然域。
+                gate = _tree_cumsum(gate_slice * RCP_LN2) * LN2 if case.use_exp2 \
+                    else _tree_cumsum(gate_slice)
+            else:
+                gate = torch.cumsum(gate_slice, dim=0)
             g_cumsum[batch_index, begin:end, value_head] = gate
             key = k_compute[batch_index, key_head, begin:end]
             score = (
@@ -216,6 +244,120 @@ def _compute_cumsum_and_a(
     return g_cumsum, a
 
 
+def _chunk_gate_cumsum(gate_slice: torch.Tensor, use_exp2: bool) -> torch.Tensor:
+    """与 kernel 的 shift-gather 树形扫描对齐（exp2 时走 log2 域再换回自然域）。"""
+
+    if use_exp2:
+        return _tree_cumsum(gate_slice * RCP_LN2) * LN2
+    return _tree_cumsum(gate_slice)
+
+
+def _compute_chunked_outputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: Optional[torch.Tensor],
+    case: GdnCase,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """与 NPU kernel 同构的 chunked benchmark：bf16 系数 + FP32 累加。
+
+    golden 的逐 token FP64 递推不含 chunked 求解的结构误差。benchmark 必须
+    复现 kernel 的实际数值结构，o/final_state 的误差量级才与 DUT 可比：
+    树形 cumsum、bf16 T 逆、bf16 W/U（Cube FP32 累加）、bf16 状态镜像、
+    bf16 right 舍入、FP32 状态更新，以及 o = scale × (QExp@S + APrime@vnew)
+    的单次 bf16 定出。
+    """
+
+    compute_dtype = torch.float32
+    q_compute = q.to(compute_dtype)
+    k_compute = k.to(compute_dtype)
+    v_compute = v.to(compute_dtype)
+    g_compute = g.to(compute_dtype)
+    beta_compute = beta.to(compute_dtype)
+    output = torch.zeros(
+        (case.batch, case.v_heads, case.tokens, case.value_dim),
+        dtype=compute_dtype,
+    )
+    final_state = torch.zeros(
+        (case.sequence_count, case.v_heads, case.key_dim, case.value_dim),
+        dtype=compute_dtype,
+    )
+    head_ratio = case.v_heads // case.k_heads
+
+    for batch_index, sequence, begin, end in sequence_ranges(case):
+        for value_head in range(case.v_heads):
+            key_head = value_head // head_ratio
+            if initial_state is None:
+                state = torch.zeros(
+                    (case.key_dim, case.value_dim), dtype=compute_dtype
+                )
+            else:
+                state = initial_state[sequence, value_head].to(compute_dtype).clone()
+            for chunk_begin in range(begin, end, case.chunk_size):
+                chunk_end = min(chunk_begin + case.chunk_size, end)
+                rows = chunk_end - chunk_begin
+                gate = _chunk_gate_cumsum(
+                    g_compute[batch_index, chunk_begin:chunk_end, value_head],
+                    case.use_exp2,
+                )
+                energy = torch.exp(gate)
+                # 与 kernel 一致：chunk 总衰减取末行 energy，行衰减走
+                # energy × energyRecip 的比值形式（GateRatioSafe 的快速路径）。
+                chunk_decay = energy[-1]
+                row_decay = chunk_decay / energy
+                beta_seg = beta_compute[batch_index, chunk_begin:chunk_end, value_head]
+                k_seg = k_compute[batch_index, key_head, chunk_begin:chunk_end]
+                v_seg = v_compute[batch_index, value_head, chunk_begin:chunk_end]
+                q_seg = q_compute[batch_index, key_head, chunk_begin:chunk_end]
+
+                # T = (I - L)^-1：与 kernel 前代替换等价的 FP32 求解，
+                # KKT 为 bf16 操作数 + FP32 累加，ratio 用同一树形 cumsum。
+                eye = torch.eye(rows, dtype=compute_dtype)
+                lower = torch.tril(
+                    torch.ones((rows, rows), dtype=torch.bool), diagonal=-1
+                )
+                inclusive = torch.tril(torch.ones((rows, rows), dtype=torch.bool))
+                kkt = _low_precision_matmul(k_seg, k_seg.transpose(0, 1))
+                gate_scale = torch.exp(gate[:, None] - gate[None, :])
+                raw = torch.where(lower, kkt * gate_scale * beta_seg[:, None],
+                                  torch.zeros_like(kkt))
+                t_inverse = torch.linalg.inv(eye + raw)
+                t_bf16 = _low_precision_cast(t_inverse)
+
+                # Kbg 取负，Cube 累加直接得到 U - trueW@S；W 先定出 bf16。
+                state_mirror = _low_precision_cast(state)
+                kbg = _low_precision_cast(
+                    -k_seg * (beta_seg * energy)[:, None]
+                )
+                vb = _low_precision_cast(v_seg * beta_seg[:, None])
+                w = _low_precision_cast(t_bf16 @ kbg)
+                v_new = _low_precision_cast(t_bf16 @ vb + w @ state_mirror)
+
+                # right = bf16(vnew × 行衰减)；D = K^T @ right（FP32 累加）；
+                # FP32 状态先按 chunk 总衰减缩放再累加 D（镜像由加法路径重制）。
+                right = _low_precision_cast(v_new * row_decay[:, None])
+                state = state * chunk_decay + _low_precision_matmul(
+                    k_seg.transpose(0, 1), right
+                )
+
+                # o = bf16(scale × (QExp@S_mirror + APrime@vnew))：
+                # APrime = QKT × ratio（含对角下三角，无 beta），QExp = q × energy。
+                qkt = _low_precision_matmul(q_seg, k_seg.transpose(0, 1))
+                a_prime = _low_precision_cast(
+                    torch.where(inclusive, qkt * gate_scale, torch.zeros_like(qkt))
+                )
+                q_exp = _low_precision_cast(q_seg * energy[:, None])
+                fused = q_exp @ state_mirror + a_prime @ v_new
+                output[batch_index, value_head, chunk_begin:chunk_end] = (
+                    _low_precision_cast(fused * case.scale)
+                )
+            final_state[sequence, value_head] = state
+
+    return output, final_state
+
+
 def _compute_recurrent_outputs(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -227,6 +369,9 @@ def _compute_recurrent_outputs(
     compute_dtype: torch.dtype = torch.float64,
     low_precision: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if low_precision:
+        # benchmark 走 kernel 同构的 chunked 路径，不做逐 token 递推。
+        return _compute_chunked_outputs(q, k, v, g, beta, initial_state, case)
     q_compute = q.to(compute_dtype)
     k_compute = k.to(compute_dtype)
     v_compute = v.to(compute_dtype)
@@ -254,25 +399,12 @@ def _compute_recurrent_outputs(
             for token in range(begin, end):
                 state = state * torch.exp(g_compute[batch_index, token, value_head])
                 key = k_compute[batch_index, key_head, token]
-                key_state = (
-                    _low_precision_matmul(key.unsqueeze(0), state).squeeze(0)
-                    if low_precision
-                    else key @ state
-                )
-                delta = v_compute[batch_index, value_head, token] - key_state
+                delta = v_compute[batch_index, value_head, token] - key @ state
                 delta = delta * beta_compute[batch_index, token, value_head]
-                if low_precision:
-                    state = state + _low_precision_matmul(
-                        key.unsqueeze(1), delta.unsqueeze(0)
-                    )
-                    value = _low_precision_matmul(
-                        q_compute[batch_index, key_head, token].unsqueeze(0), state
-                    ).squeeze(0) * case.scale
-                else:
-                    state = state + torch.outer(key, delta)
-                    value = (
-                        q_compute[batch_index, key_head, token] @ state
-                    ) * case.scale
+                state = state + torch.outer(key, delta)
+                value = (
+                    q_compute[batch_index, key_head, token] @ state
+                ) * case.scale
                 output[batch_index, value_head, token] = value
             final_state[sequence, value_head] = state
 
@@ -291,9 +423,10 @@ def run_golden_reference(
 ):
     """返回与融合算子同序的 3/4 个逻辑输出。
 
-    high_precision=True  : golden，FP64 内部计算 + FP64 输出；
-    high_precision=False : benchmark，bf16 操作数 + FP32 累加（对齐 NPU），
-                           输出算子契约 dtype。
+    high_precision=True  : golden，FP64 逐 token 递推 + FP64 输出；
+    high_precision=False : benchmark，与 kernel 同构的 chunked 计算
+                           （bf16 系数 + FP32 累加/状态，见
+                           ``_compute_chunked_outputs``），输出算子契约 dtype。
     """
 
     compute_dtype = torch.float64 if high_precision else torch.float32

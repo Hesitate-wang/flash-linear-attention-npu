@@ -98,6 +98,7 @@ def build_inputs(values: dict[str, Any]):
         cu_seqlens=_cu_seqlens(
             _text(values["cu_seqlens_spec"]), q.shape[2], is_varlen
         ),
+        use_exp2=_bool(values.get("use_exp2", False)),
     )
     case.validate()
     if scenario == "dense" and is_varlen:
@@ -281,9 +282,17 @@ class FunctionApi(BaseApi):
         return normalized[0] if len(normalized) == 1 else tuple(normalized)
 
     def export_custom_data(self, *_args, **_kwargs):
+        # ATK 依据 ``reference`` 识别每一路的数据来源并配对：
+        # dut=aclnn_dut，golden=cpu_fp64，benchmark=cpu_fp32。
+        reference = {
+            "dut": "aclnn_dut",
+            "golden": "cpu_fp64",
+            "benchmark": "cpu_fp32",
+        }.get(self._role, "uninitialized")
         return {
             "output_names": list(self._output_names),
             "role": self._role,
+            "reference": reference,
             "target": {
                 "dut": "chunk_gated_delta_rule_fwd",
                 "golden": "cpu_fp64_reference",
