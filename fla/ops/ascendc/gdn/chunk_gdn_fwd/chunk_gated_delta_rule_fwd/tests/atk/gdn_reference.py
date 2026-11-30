@@ -277,8 +277,8 @@ def run_golden_reference(
     )
     g_cumsum, a = _compute_cumsum_and_a(k, g, beta, case, compute_dtype)
     a = mask_a_contract(a, case)
-    # 与仓内其它 cv_fused_double_benchmark 算子保持一致：
-    # benchmark（high_precision）保持 FP64 不量化，golden 才按算子契约量化。
+    # benchmark 必须保持 FP64 输出（双标杆的分子/分母基准），
+    # golden 才按算子契约量化。
     if high_precision:
         if case.output_final_state:
             return output, final_state, g_cumsum, a

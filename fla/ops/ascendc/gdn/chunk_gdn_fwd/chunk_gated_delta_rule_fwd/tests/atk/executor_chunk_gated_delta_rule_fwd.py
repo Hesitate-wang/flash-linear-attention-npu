@@ -143,7 +143,7 @@ def _normalize_o_for_comparison(output, case: GdnCase, role: str):
 
 
 def run_cpu(inputs, case: GdnCase, public_dtype, high_precision: bool):
-    """CPU 双标杆：benchmark=FP64，golden=同精度（FP32 内部）。"""
+    """CPU 双标杆：golden=FP64 基准，benchmark=FP32 同精度实现。"""
 
     return run_golden_reference(*inputs, case, public_dtype, high_precision)
 
@@ -223,8 +223,8 @@ class FunctionApi(BaseApi):
         if self._role in {"benchmark", "golden"}:
             target = (
                 "cpu_fp64_reference"
-                if self._role == "benchmark"
-                else "cpu_same_precision_reference"
+                if self._role == "golden"
+                else "cpu_fp32_reference"
             )
             print(
                 f"[gdn-double-atk] case={self._case_id} "
@@ -257,7 +257,7 @@ class FunctionApi(BaseApi):
                     self._inputs,
                     self._case,
                     self._public_dtype,
-                    high_precision=(self._role == "benchmark"),
+                    high_precision=(self._role == "golden"),
                 )
             else:
                 raise RuntimeError(f"未知执行角色：{self._role}")
@@ -285,8 +285,8 @@ class FunctionApi(BaseApi):
             "role": self._role,
             "target": {
                 "dut": "chunk_gated_delta_rule_fwd",
-                "golden": "cpu_same_precision_reference",
-                "benchmark": "cpu_fp64_reference",
+                "golden": "cpu_fp64_reference",
+                "benchmark": "cpu_fp32_reference",
             }.get(self._role, "uninitialized"),
             "benchmark_role_transport": "atk_named_npu_node",
             "execution_device_id": self._execution_device_id,
