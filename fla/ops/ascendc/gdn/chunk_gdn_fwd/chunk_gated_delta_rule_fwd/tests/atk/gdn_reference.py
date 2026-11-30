@@ -264,9 +264,9 @@ def run_golden_reference(
 ):
     """返回与融合算子同序的 3/4 个逻辑输出。
 
-    high_precision=True  : ATK 双标杆的 benchmark，FP64 内部计算；
-    high_precision=False : ATK 双标杆的 benchmark，FP32 内部实现。
-    两路都按算子契约量化输出（ATK 要求三路 dtype 一致）。
+    high_precision=True  : golden，FP64 内部计算 + FP64 输出（比较基准）；
+    high_precision=False : benchmark，FP32 内部计算，输出契约 dtype，
+                           由执行器 up-cast 到 FP64 后再比较。
     """
 
     compute_dtype = torch.float64 if high_precision else torch.float32
@@ -277,13 +277,13 @@ def run_golden_reference(
     )
     g_cumsum, a = _compute_cumsum_and_a(k, g, beta, case, compute_dtype)
     a = mask_a_contract(a, case)
-    # ATK 的 cv_fused_double_benchmark 要求三路输出 dtype 一致，因此
-    # golden 与 benchmark 都按算子契约量化，差异只来自内部计算精度
-    # （FP64 vs FP32），体现为 bf16/fp32 输出的 1 ULP 级差别。
-    output = output.to(public_dtype)
-    final_state = final_state.float()
-    g_cumsum = g_cumsum.float()
-    a = a.to(public_dtype)
+    # golden 保持 FP64 输出，作为比较基准；benchmark 输出算子契约 dtype，
+    # 由执行器在返回前统一 up-cast 到 FP64，避免 down-cast 引入误差。
+    if not high_precision:
+        output = output.to(public_dtype)
+        final_state = final_state.float()
+        g_cumsum = g_cumsum.float()
+        a = a.to(public_dtype)
     if case.output_final_state:
         return output, final_state, g_cumsum, a
     return output, g_cumsum, a
