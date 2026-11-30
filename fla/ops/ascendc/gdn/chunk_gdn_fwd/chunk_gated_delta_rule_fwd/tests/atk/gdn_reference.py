@@ -265,8 +265,8 @@ def run_golden_reference(
     """返回与融合算子同序的 3/4 个逻辑输出。
 
     high_precision=True  : ATK 双标杆的 benchmark，FP64 内部计算；
-    high_precision=False : ATK 双标杆的 golden，NPU 同精度的 CPU 实现（FP32 内部），
-                           输出按算子契约量化；benchmark 分支保持 FP64 不量化。
+    high_precision=False : ATK 双标杆的 benchmark，FP32 内部实现。
+    两路都按算子契约量化输出（ATK 要求三路 dtype 一致）。
     """
 
     compute_dtype = torch.float64 if high_precision else torch.float32
@@ -277,12 +277,9 @@ def run_golden_reference(
     )
     g_cumsum, a = _compute_cumsum_and_a(k, g, beta, case, compute_dtype)
     a = mask_a_contract(a, case)
-    # benchmark 必须保持 FP64 输出（双标杆的分子/分母基准），
-    # golden 才按算子契约量化。
-    if high_precision:
-        if case.output_final_state:
-            return output, final_state, g_cumsum, a
-        return output, g_cumsum, a
+    # ATK 的 cv_fused_double_benchmark 要求三路输出 dtype 一致，因此
+    # golden 与 benchmark 都按算子契约量化，差异只来自内部计算精度
+    # （FP64 vs FP32），体现为 bf16/fp32 输出的 1 ULP 级差别。
     output = output.to(public_dtype)
     final_state = final_state.float()
     g_cumsum = g_cumsum.float()

@@ -2,8 +2,8 @@
 """ATK ``cv_fused_double_benchmark`` 的三路角色合同。
 
 dut       = 融合算子（NPU 命名节点 ``phase6``/``npu_dut``）
-golden    = FP64 基准实现（``is_benchmark_task=False``）
-benchmark = NPU 同精度的 FP32 CPU 实现（``is_benchmark_task=True``）
+golden    = FP64 基准实现（``is_benchmark_task=True``）
+benchmark = FP32 同精度 CPU 实现（``is_benchmark_task=False``）
 
 golden 与 benchmark 都由 ATK 在 CPU node 上调用，靠 is_benchmark_task 区分。
 """
@@ -28,14 +28,16 @@ def role_for_atk_task(
     """ATK 双标杆：CPU 上同时承载 FP64 benchmark 与同精度 golden，NPU 只跑 dut。
 
     ATK 会对同一个 CPU node 调用两次：
-    ``is_benchmark_task=True``  -> benchmark，FP32 同精度实现；
-    ``is_benchmark_task=False`` -> golden，FP64 基准。
+    ``is_benchmark_task=True``  -> golden，FP64 基准；
+    ``is_benchmark_task=False`` -> benchmark，FP32 同精度实现。
     """
 
     device = str(device).strip().lower()
     node_name = str(node_name).strip()
     if device == "cpu":
-        return "benchmark" if is_benchmark_task else "golden"
+        # 与 chunk_kda_fwd_finalize 一致：is_benchmark_task=True 是 FP64 golden，
+        # False 是 FP32 benchmark（low_precision）。
+        return "golden" if is_benchmark_task else "benchmark"
     if device != "npu" or is_benchmark_task:
         raise RuntimeError(
             "无法识别 ATK 双标杆任务："
