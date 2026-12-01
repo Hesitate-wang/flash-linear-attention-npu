@@ -3,9 +3,10 @@
 与 `chunk_kda_fwd` 一样直接写真实算子张量与属性，不使用 marker tensor 或
 序列化的 case_spec。两个产物：
 
-- `atk_chunk_gated_delta_rule_fwd.json`：250 条精度用例，dtype_numbers 与
-  `chunk_gated_delta_rule_fwd.yaml` 对齐（bf16/fp16 各 125 条），覆盖
-  layout × scenario × chunk64/128 × V128/256 × 定长/变长 × 状态开关。
+- `atk_chunk_gated_delta_rule_fwd.json`：255 条精度用例（全部 bf16、
+  chunk64/V128），覆盖 layout × scenario × 定长/变长 × 状态开关 × 头组合
+  × 链长（T=1..131072，最长 2048 chunk）。三个组共用同一骨架，但
+  core/state/heads 的长度集合按组轮换，组间差异是结构性的，不只是换种子。
 - `atk_chunk_gated_delta_rule_fwd_mss.json`：每个 (chunk, V) 一条，带初态与
   终态，用于确定性/内存检测。
 - `atk_chunk_gated_delta_rule_fwd_perf.json`：4 条大 T 用例，仅看性能。
@@ -49,7 +50,7 @@ K_DIM = 128
 SCALE = 1.0 / math.sqrt(K_DIM)
 
 DTYPES = ("bf16",)
-# 单 dtype、单 (chunk,V) 下用多组不同参数的 profile 撑满矩阵。
+# 三个组共用骨架；core/state/heads 的长度集合按组轮换，组间是结构差异。
 PROFILE_GROUPS = 3
 LAYOUTS = ("BNSD", "BSND", "NTD", "TND")
 SCENARIOS = (
@@ -76,6 +77,10 @@ HEAD_PROFILES = (
     (4, 16),
 )
 TOKEN_BOUNDARIES = (1, 63, 64, 65, 127, 128, 129, 255, 256, 257)
+# 按组轮换的长度集合：组间同一 ordinal 的用例形状不同，扩大链长覆盖。
+CORE_T_SETS = ((65, 129, 255, 1024), (512, 768, 1536, 2048), (66, 130, 257, 4096))
+STATE_T_PAIRS = ((65, 129), (129, 255), (255, 513))
+HEAD_T_SETS = ((64, 65, 129, 256), (256, 512, 1024, 2048), (65, 127, 257, 1025))
 
 STANDARD = {
     "acc": {
@@ -181,6 +186,10 @@ def _base_spec(
     ordinal: int,
 ) -> dict:
     use_exp2 = ordinal % 2 == 0
+    # 长链下 [-1,1] 门控的全局随机游走（σ_end=0.577√T）会让 exp(漂移) 溢出
+    # fp32（上限 e^88.7，T≳1万时必然越过）。振幅按 14/√T 封顶，把全局漂移
+    # 稳定在 σ≈8（与 T=255 的现有用例相当），T≤196 保持原 [-1,1] 不变。
+    g_amplitude = min(1.0, 14.0 / math.sqrt(T))
     return {
         "label": label,
         "dtype": dtype,
@@ -196,6 +205,7 @@ def _base_spec(
         "is_varlen": is_varlen,
         "cu": cu,
         "seed": seed,
+        "g_range": [-g_amplitude, g_amplitude],
         "use_exp2": use_exp2,
         "use_qk_l2norm_in_kernel": ordinal % 3 != 0,
         "use_beta_sigmoid_in_kernel": ordinal % 4 == 0,
@@ -254,7 +264,7 @@ def _build_core(dtype: str, group: int = 0) -> list[dict]:
             is_varlen = scenario == "varlen" or (
                 scenario.startswith("state_") and ordinal % 2 == 0
             )
-            total_t = (65, 129, 255, 1024)[ordinal % 4]
+            total_t = CORE_T_SETS[group % len(CORE_T_SETS)][ordinal % 4]
             cu = None
             if is_varlen:
                 _, cu = _varlen_plan(total_t, "balanced", SEED_BASE + ordinal)
@@ -348,7 +358,7 @@ def _build_state(dtype: str, group: int = 0) -> list[dict]:
                         B=1,
                         HK=2,
                         HV=4,
-                        T=(65, 129)[ordinal % 2],
+                        T=STATE_T_PAIRS[group % len(STATE_T_PAIRS)][ordinal % 2],
                         V=128,
                         chunk_size=64,
                         is_varlen=False,
@@ -399,69 +409,88 @@ def _build_state(dtype: str, group: int = 0) -> list[dict]:
     return profiles
 
 
-def _build_switch(dtype: str, group: int = 0) -> list[dict]:
-    """8 个开关三元组 + 7 个 qk/neg-eigval 组合 = 15 条/dtype。"""
+def _build_lengths(dtype: str, group: int = 0) -> list[dict]:
+    """15 条链长用例：2 条结构特型 + 12 条正态采样链长 + 1 条极端链。
 
+    替代原 `_build_switch`：l2norm/beta_sigmoid/neg_eigval 等开关不转发给
+    DUT，其组合只是默认路径的重复测试；链长才是 final_state 漂移与流水线
+    尾 drain 的真实压力维度。链长主体按正态分布采样（中心 T≈1024、
+    std≈480，截断到 [64, 4096]），超长序列样例收敛为每组一条
+    （g0=40K/g1=64K/g2=128K token，640/1024/2048 个 chunk），并用
+    HK=HV=1、B=1 控制 CPU golden 的逐 token 递推耗时与设备显存。
+    """
+
+    EXTREME_T = (40960, 65536, 131072)
+    GAUSS_CENTER = 1024
+    GAUSS_STD = 480
+    rng = random.Random(SEED_BASE + 700 + group * 1000)
     profiles = []
-    ordinal = 0
-    for use_exp2 in (False, True):
-        for use_qk_l2norm in (False, True):
-            for use_beta_sigmoid in (False, True):
-                is_varlen = ordinal % 4 == 0
-                total_t = 4 if is_varlen else (3, 129, 257)[ordinal % 3]
-                cu = [0, 1, 2, 3, 4] if is_varlen else None
-                scenario = SCENARIOS[ordinal % len(SCENARIOS)]
-                if is_varlen and scenario in {"dense"}:
-                    scenario = "varlen"
-                elif not is_varlen and scenario == "varlen":
-                    scenario = "dense"
-                spec = _base_spec(
-                    dtype,
-                    f"sw_exp2{int(use_exp2)}_l2{int(use_qk_l2norm)}_bs{int(use_beta_sigmoid)}",
-                    layout=LAYOUTS[ordinal % len(LAYOUTS)],
-                    scenario=scenario,
-                    B=1 if is_varlen else 1 + ordinal % 2,
-                    HK=2,
-                    HV=8,
-                    T=total_t,
-                    V=128,
-                    chunk_size=64,
-                    is_varlen=is_varlen,
-                    cu=cu,
-                    seed=SEED_BASE + 300 + group * 1000 + ordinal,
-                    ordinal=ordinal,
-                )
-                spec["use_exp2"] = use_exp2
-                spec["use_qk_l2norm_in_kernel"] = use_qk_l2norm
-                spec["use_beta_sigmoid_in_kernel"] = use_beta_sigmoid
-                profiles.append(spec)
-                ordinal += 1
-    for allow_neg_eigval in (False, True):
-        for use_qk_l2norm in (False, True):
-            for use_exp2 in (False, True):
-                if ordinal >= 15:
-                    break
-                spec = _base_spec(
-                    dtype,
-                    f"sw_neg{int(allow_neg_eigval)}_l2{int(use_qk_l2norm)}_e{int(use_exp2)}",
-                    layout="BNSD",
-                    scenario="dense",
-                    B=2,
-                    HK=4,
-                    HV=4,
-                    T=65,
-                    V=128,
-                    chunk_size=64,
-                    is_varlen=False,
-                    cu=None,
-                    seed=SEED_BASE + 300 + group * 1000 + ordinal,
-                    ordinal=ordinal,
-                )
-                spec["allow_neg_eigval"] = allow_neg_eigval
-                spec["use_qk_l2norm_in_kernel"] = use_qk_l2norm
-                spec["use_exp2"] = use_exp2
-                profiles.append(spec)
-                ordinal += 1
+
+    def add(label, *, layout, scenario, B, HK, HV, T, is_varlen, cu, ordinal):
+        spec = _base_spec(
+            dtype,
+            label,
+            layout=layout,
+            scenario=scenario,
+            B=B,
+            HK=HK,
+            HV=HV,
+            T=T,
+            V=128,
+            chunk_size=64,
+            is_varlen=is_varlen,
+            cu=cu,
+            seed=SEED_BASE + 700 + group * 1000 + ordinal,
+            ordinal=ordinal,
+        )
+        _validate_spec(spec)
+        profiles.append(spec)
+
+    # 结构特型：长链×高并行（B*Hv=64）与极短+极长序列同 pack。
+    add("len_t1024_hv64", layout="BNSD", scenario="state_initial_final",
+        B=2, HK=8, HV=32, T=1024, is_varlen=False, cu=None, ordinal=0)
+    add("len_t2048_short_front", layout="TND", scenario="varlen",
+        B=1, HK=1, HV=4, T=2048, is_varlen=True, cu=[0, 1, 2048], ordinal=1)
+
+    # 正态采样链长：scenario/layout/head 轮转，varlen 用 balanced 切分。
+    for ordinal in range(2, 14):
+        total_t = int(round(rng.gauss(GAUSS_CENTER, GAUSS_STD)))
+        while not 64 <= total_t <= 4096:
+            total_t = int(round(rng.gauss(GAUSS_CENTER, GAUSS_STD)))
+        scenario = ("state_zero_final", "dense", "state_initial_final",
+                    "varlen")[ordinal % 4]
+        hk, hv = HEAD_PROFILES[(ordinal * 5) % len(HEAD_PROFILES)]
+        cu = None
+        is_varlen = scenario == "varlen"
+        if is_varlen:
+            cu = _split_cu(total_t, min(4, total_t), SEED_BASE + 700 + ordinal)
+        add(
+            f"len_n{ordinal}_t{total_t}",
+            layout=LAYOUTS[ordinal % len(LAYOUTS)],
+            scenario=scenario,
+            B=1 if is_varlen else 1 + ordinal % 2,
+            HK=hk,
+            HV=hv,
+            T=total_t,
+            is_varlen=is_varlen,
+            cu=cu,
+            ordinal=ordinal,
+        )
+
+    # 每组一条极端链：40K/64K/128K token 的单链漂移与 drain 极限。
+    extreme_t = EXTREME_T[group % len(EXTREME_T)]
+    add(
+        f"len_t{extreme_t}_extreme",
+        layout=LAYOUTS[group % len(LAYOUTS)],
+        scenario=("state_initial_final", "state_zero_final", "dense")[group % 3],
+        B=1,
+        HK=1,
+        HV=1,
+        T=extreme_t,
+        is_varlen=False,
+        cu=None,
+        ordinal=14,
+    )
     assert len(profiles) == 15
     return profiles
 
@@ -486,7 +515,7 @@ def _build_heads(dtype: str, group: int = 0) -> list[dict]:
             B=1 if ordinal % 5 == 0 else 1 + ordinal % 2,
             HK=hk,
             HV=hv,
-            T=(64, 65, 129, 256)[ordinal % 4],
+            T=HEAD_T_SETS[group % len(HEAD_T_SETS)][ordinal % 4],
             V=v_dim,
             chunk_size=chunk_size,
             is_varlen=ordinal % 5 == 0,
@@ -510,7 +539,7 @@ def _build_profiles() -> list[dict]:
                 _build_core(dtype, group)
                 + _build_boundary(dtype, group)
                 + _build_state(dtype, group)
-                + _build_switch(dtype, group)
+                + _build_lengths(dtype, group)
                 + _build_heads(dtype, group)
             )
             assert len(group_profiles) == 85, (dtype, group, len(group_profiles))
@@ -653,7 +682,7 @@ def _inputs(spec: dict, *, extended: bool) -> list[dict]:
         _input("q", dtype, [-0.05, 0.05], input_type="tensor", shape=shapes["q"]),
         _input("k", dtype, [-0.05, 0.05], input_type="tensor", shape=shapes["k"]),
         _input("v", dtype, [-0.05, 0.05], input_type="tensor", shape=shapes["v"]),
-        _input("g", "fp32", [-1, 1], input_type="tensor", shape=shapes["g"]),
+        _input("g", "fp32", list(spec["g_range"]), input_type="tensor", shape=shapes["g"]),
         _input("beta", dtype, [-1, 1], input_type="tensor", shape=shapes["beta"]),
         _input("scale", "float", SCALE),
         _input("chunk_size", "int", int(spec["chunk_size"])),
@@ -728,7 +757,7 @@ def _case_payload(
         "save_name": OP_NAME,
         "uuid": None,
         "downloaded": False,
-        "is_boundary": bool(spec.get("label", "").startswith(("t", "state_", "mss_"))),
+        "is_boundary": bool(spec.get("label", "").startswith(("t", "state_", "mss_", "len_"))),
         "xrun_cs_name": None,
         "xrun_data": None,
         "strategy": None,
@@ -766,7 +795,7 @@ def _configure_case(case_config, profile: dict, index: int):
         "q": (profile["dtype"], shapes["q"], [-0.05, 0.05]),
         "k": (profile["dtype"], shapes["k"], [-0.05, 0.05]),
         "v": (profile["dtype"], shapes["v"], [-0.05, 0.05]),
-        "g": ("fp32", shapes["g"], [-1, 1]),
+        "g": ("fp32", shapes["g"], list(profile["g_range"])),
         "beta": (profile["dtype"], shapes["beta"], [-1, 1]),
     }
     attrs = {
@@ -835,7 +864,7 @@ def _configure_case(case_config, profile: dict, index: int):
     case_config.outputs = None
     case_config.save_name = OP_NAME
     case_config.is_boundary = bool(
-        str(profile.get("label", "")).startswith(("t", "state_", "mss_"))
+        str(profile.get("label", "")).startswith(("t", "state_", "mss_", "len_"))
     )
     return case_config
 
