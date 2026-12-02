@@ -21,10 +21,11 @@ __aicore__ inline void RunProducer(const PhaseArgs &args, const FusedTilingData 
     role.Run();
 }
 
-__aicore__ inline void RunConsumer(const PhaseArgs &args, const FusedTilingData &td,
-                                   uint32_t chain, bool idle)
+template <bool WriteH>
+__aicore__ inline void RunConsumerWithH(const PhaseArgs &args, const FusedTilingData &td,
+                                        uint32_t chain, bool idle)
 {
-    ConsumerRole role;
+    ConsumerRole<WriteH> role;
     role.Init(args, td);
     role.BeginChain(args, chain, idle);
     role.RunPrologue();
@@ -76,6 +77,18 @@ __aicore__ inline void RunConsumer(const PhaseArgs &args, const FusedTilingData 
         }
     }
     role.EndChain();
+}
+
+__aicore__ inline void RunConsumer(const PhaseArgs &args, const FusedTilingData &td,
+                                   uint32_t chain, bool idle)
+{
+    // Dispatch once per pass. The false specialization contains no h-export
+    // call, so the default hot path keeps its original register/codegen shape.
+    if (td.writeH != 0) {
+        RunConsumerWithH<true>(args, td, chain, idle);
+    } else {
+        RunConsumerWithH<false>(args, td, chain, idle);
+    }
 }
 
 __aicore__ inline void RunSparsePipeline(const PhaseArgs &args, const FusedTilingData &td)

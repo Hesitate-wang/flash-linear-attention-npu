@@ -45,6 +45,7 @@ constexpr int32_t kConsQReleaseEventIds[2] = {3, 4};
 // much later in RunCubeAfterWu.
 constexpr int32_t kConsAPrimeReleaseEventIds[2] = {2, 3};
 
+template <bool WriteH>
 class ConsumerRole {
 public:
     __aicore__ inline void Init(const PhaseArgs &args, const FusedTilingData &td)
@@ -63,7 +64,7 @@ public:
         gmG_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args.rawG));
         gmBeta_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args.beta));
         gmO_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args.o));
-        if (td.writeH != 0) {
+        if constexpr (WriteH) {
             gmH_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args.h));
         }
         if (td.hasALog != 0) {
@@ -199,9 +200,9 @@ public:
             WaitUbRelease(ubUArmed_, 3);
             WaitUbRelease(ubRightArmed_, 4);
             WaitUbRelease(ubStateBArmed_, 5);
-            // Drain deferred gate/h exports before final-state output or the
-            // next pass reuses this role's local event IDs.
-            DrainDeferredExports();
+            if constexpr (WriteH) {
+                DrainDeferredExports();
+            }
             if (!idle_ && td_.storeFinalState != 0) {
                 const int64_t offset = StateOffset();
                 if (td_.stateFp32 != 0) {
@@ -270,7 +271,9 @@ private:
             ubQHat_ = buf.GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kCUbQHat);
             ubKHat_ = buf.GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kCUbKHat);
             ubZeroBf_ = buf.GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kCUbZero);
-            ubHExport_ = buf.GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kCUbHExport);
+            if constexpr (WriteH) {
+                ubHExport_ = buf.GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kCUbHExport);
+            }
             for (uint32_t gateSlot = 0; gateSlot < 3; ++gateSlot) {
                 ubG_[gateSlot] = buf.GetBuffer<BufferType::ASCEND_UB, float>(
                     kCUbGates + gateSlot * kCUbGateSlotBytes);
@@ -459,8 +462,8 @@ private:
         LocalTensor<bfloat16_t> statePanel = ubStateB_[half * kHalfDim * kHalfDim];
         CopyNzToL1(hPanel, statePanel, kHalfDim, kHalfDim, kDim,
                    sub_ * static_cast<uint32_t>(kHalfDim));
-        if (td_.writeH != 0) {
-            // Keep the optional export out of the default hot instruction path.
+        if constexpr (WriteH) {
+            // This call is absent from the default specialization.
             ExportHState(chunk, half, statePanel);
         }
         if (half != 0) {
