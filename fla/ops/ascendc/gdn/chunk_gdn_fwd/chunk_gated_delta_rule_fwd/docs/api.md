@@ -33,8 +33,8 @@ No output ABI change. Stable Python continues returning `(o, final_state, g_cums
 
 ## Compatibility
 
-- Chunk32 key 32, its existing kernel and its input constraints are unchanged. Its current ACLNN restriction against intermediate exports remains explicit until a kernel implementing those exports is introduced.
-- The low-level chunk32 output order and attribute prefix now match upstream/main; no upstream chunk32 kernel implementation is merged by this change.
+- Chunk32 key 32 now uses upstream/main's kernel, tiling and ACLNN optional-output implementation, including g_cumsum/A, hats/rstd, h and beta_eff.
+- The shared chunk32 vector header keeps a chunk64-local tight-stride `StoreNzEvenOdd32`; main's padded chunk32 NZ layout must not leak into sparse key64.
 - Phase6 keys 1, 2, and 301 and their workspace layout are unchanged.
 - All calls not matching the complete new predicate retain existing dispatch and validation.
 - The new route requires a private tiling key and POD, with host/device predicate parity.

@@ -465,16 +465,6 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
     CHECK_COND(params.aLogOptional == nullptr && params.dtBiasOptional == nullptr,
                ACLNN_ERR_PARAM_INVALID,
                "chunkSize=32 does not support aLog or dtBias.");
-    CHECK_COND(params.qHatOutOptional == nullptr &&
-                   params.kHatOutOptional == nullptr &&
-                   params.qRstdOutOptional == nullptr &&
-                   params.kRstdOutOptional == nullptr &&
-                   params.betaEffOutOptional == nullptr &&
-                   params.gCumsumOutOptional == nullptr &&
-                   params.aOutOptional == nullptr &&
-                   params.hOutOptional == nullptr,
-               ACLNN_ERR_PARAM_INVALID,
-               "chunkSize=32 does not export intermediate tensors.");
     CHECK_COND(Rank(params.q) == 4 && Rank(params.k) == 4 &&
                    Rank(params.v) == 4 && Rank(params.oOut) == 4 &&
                    Rank(params.g) == 3 && Rank(params.beta) == 3,
@@ -549,6 +539,55 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
                    ACLNN_ERR_PARAM_INVALID,
                    "chunkSize=32 finalStateOut is FP32 when initialState is absent or FP32, "
                    "and BF16 when initialState is BF16.");
+    }
+    // Match upstream/main's chunk32 optional-output contract.
+    CHECK_COND((params.gCumsumOutOptional == nullptr) == (params.aOutOptional == nullptr),
+               ACLNN_ERR_PARAM_INVALID,
+               "chunkSize=32 g_cumsum and A must be provided together.");
+    const bool anyL2 = params.qHatOutOptional != nullptr || params.kHatOutOptional != nullptr ||
+                       params.qRstdOutOptional != nullptr || params.kRstdOutOptional != nullptr;
+    const bool allL2 = params.qHatOutOptional != nullptr && params.kHatOutOptional != nullptr &&
+                       params.qRstdOutOptional != nullptr && params.kRstdOutOptional != nullptr;
+    CHECK_COND(!anyL2 || allL2, ACLNN_ERR_PARAM_INVALID,
+               "chunkSize=32 L2 outputs must be provided together.");
+    if (anyL2) {
+        const bool hatShape = sequenceMajor
+                                  ? HasShape(params.qHatOutOptional, {batch, tokens, keyHeads, keyDim}) &&
+                                        HasShape(params.kHatOutOptional, {batch, tokens, keyHeads, keyDim})
+                                  : HasShape(params.qHatOutOptional, {batch, keyHeads, tokens, keyDim}) &&
+                                        HasShape(params.kHatOutOptional, {batch, keyHeads, tokens, keyDim});
+        CHECK_COND(hatShape &&
+                       HasShape(params.qRstdOutOptional, {batch, keyHeads, tokens}) &&
+                       HasShape(params.kRstdOutOptional, {batch, keyHeads, tokens}) &&
+                       params.qHatOutOptional->GetDataType() == DataType::DT_BF16 &&
+                       params.kHatOutOptional->GetDataType() == DataType::DT_BF16 &&
+                       params.qRstdOutOptional->GetDataType() == DataType::DT_FLOAT &&
+                       params.kRstdOutOptional->GetDataType() == DataType::DT_FLOAT,
+                   ACLNN_ERR_PARAM_INVALID,
+                   "chunkSize=32 hats match q/k and rstd is FP32 [B,Hk,T].");
+    }
+    CHECK_COND(params.betaEffOutOptional == nullptr ||
+                   (HasShape(params.betaEffOutOptional, {batch, tokens, valueHeads}) &&
+                    params.betaEffOutOptional->GetDataType() == DataType::DT_FLOAT),
+               ACLNN_ERR_PARAM_INVALID, "chunkSize=32 beta_eff is FP32 [B,T,Hv].");
+    CHECK_COND(params.hOutOptional == nullptr ||
+                   (Rank(params.hOutOptional) == 5 &&
+                    Dim(params.hOutOptional, 0) == batch &&
+                    Dim(params.hOutOptional, 1) == ExpectedChunks(params, tokens) &&
+                    Dim(params.hOutOptional, 2) == valueHeads &&
+                    Dim(params.hOutOptional, 3) == HEAD_DIM_128 &&
+                    Dim(params.hOutOptional, 4) == HEAD_DIM_128 &&
+                    params.hOutOptional->GetDataType() == DataType::DT_BF16),
+               ACLNN_ERR_PARAM_INVALID,
+               "chunkSize=32 h is BF16 [B,NT,Hv,128,128].");
+    if (params.gCumsumOutOptional != nullptr) {
+        CHECK_COND(HasShape(params.gCumsumOutOptional, {batch, tokens, valueHeads}) &&
+                       params.gCumsumOutOptional->GetDataType() == DataType::DT_FLOAT &&
+                       HasShape(params.aOutOptional, {batch, valueHeads, tokens,
+                                                      CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32}) &&
+                       params.aOutOptional->GetDataType() == DataType::DT_BF16,
+                   ACLNN_ERR_PARAM_INVALID,
+                   "chunkSize=32 g_cumsum is FP32 [B,T,Hv] and A is BF16 [B,Hv,T,32].");
     }
     return ACLNN_SUCCESS;
 }
@@ -760,12 +799,12 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
     CHECK_RET(MakeContiguous(params.initialStateOptional, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
 
     if (useChunk32) {
-        // The kernel consumes head-major q/k/v and [B,Hv,T] g/beta, and writes
-        // BSND o directly. Only the inputs are transposed here.
+        // Main chunk32 consumes head-major q/k/v and BHT g/beta, and writes BSND o.
         const bool sequenceMajor = std::strcmp(params.layout, "BSND") == 0 ||
                                    std::strcmp(params.layout, "TND") == 0;
         const int64_t batch = Dim(params.q, 0);
         const int64_t hv = sequenceMajor ? Dim(params.v, 2) : Dim(params.v, 1);
+        const int64_t hq = sequenceMajor ? Dim(params.q, 2) : Dim(params.q, 1);
         const int64_t kDim = Dim(params.q, 3);
         const int64_t vDim = Dim(params.v, 3);
         const aclTensor *qHead = sequenceMajor ? TransposeContiguous(params.q, {0, 2, 1, 3}, executorPtr)
@@ -776,42 +815,88 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
                                                : params.v;
         const aclTensor *gBht = TransposeContiguous(params.g, {0, 2, 1}, executorPtr);
         const aclTensor *betaBht = TransposeContiguous(params.beta, {0, 2, 1}, executorPtr);
+        const int64_t seqlen = sequenceMajor ? Dim(params.q, 1) : Dim(params.q, 2);
         const int64_t seqNum = SeqNum(params, batch);
-        const DataType stateDtype =
-            params.initialStateOptional == nullptr
-                ? DataType::DT_FLOAT
-                : params.initialStateOptional->GetDataType();
+        const DataType stateDtype = params.initialStateOptional == nullptr
+                                        ? DataType::DT_FLOAT
+                                        : params.initialStateOptional->GetDataType();
         const int64_t stateDim0 = params.stateVFirst ? vDim : kDim;
         const int64_t stateDim1 = params.stateVFirst ? kDim : vDim;
-        const aclTensor *finalState =
-            params.finalStateOutOptional == nullptr
-                ? executorPtr->AllocTensor(
-                      MakeShape({seqNum, hv, stateDim0, stateDim1}),
-                      stateDtype, Format::FORMAT_ND)
+        const aclTensor *finalState = params.finalStateOutOptional == nullptr
+                ? executorPtr->AllocTensor(MakeShape({seqNum, hv, stateDim0, stateDim1}),
+                                           stateDtype, Format::FORMAT_ND)
                 : params.finalStateOutOptional;
-        const aclTensor *gCumsumPlaceholder = executorPtr->AllocTensor(
-            MakeShape({1}), DataType::DT_FLOAT, Format::FORMAT_ND);
-        const aclTensor *aPlaceholder = executorPtr->AllocTensor(
-            MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND);
+
+        const bool exportGA = params.gCumsumOutOptional != nullptr;
+        const bool exportBeta = params.betaEffOutOptional != nullptr;
+        const bool exportH = params.hOutOptional != nullptr;
+        const bool exportL2 = params.qHatOutOptional != nullptr;
+        const aclTensor *gCumsumArg = executorPtr->AllocTensor(
+            exportGA ? MakeShape({batch, hv, seqlen}) : MakeShape({1}),
+            DataType::DT_FLOAT, Format::FORMAT_ND);
+        const aclTensor *aArg = exportGA
+            ? params.aOutOptional
+            : executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND);
+        const aclTensor *betaArg = executorPtr->AllocTensor(
+            exportBeta ? MakeShape({batch, hv, seqlen}) : MakeShape({1}),
+            DataType::DT_FLOAT, Format::FORMAT_ND);
+        const aclTensor *hArg = exportH
+            ? params.hOutOptional
+            : executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND);
+
+        const aclTensor *qHatHead = nullptr;
+        const aclTensor *kHatHead = nullptr;
+        const aclTensor *qRstdArg = params.qRstdOutOptional;
+        const aclTensor *kRstdArg = params.kRstdOutOptional;
+        if (exportL2 && sequenceMajor) {
+            qHatHead = executorPtr->AllocTensor(MakeShape({batch, hq, seqlen, kDim}),
+                                                DataType::DT_BF16, Format::FORMAT_ND);
+            kHatHead = executorPtr->AllocTensor(MakeShape({batch, hq, seqlen, kDim}),
+                                                DataType::DT_BF16, Format::FORMAT_ND);
+        } else if (exportL2) {
+            qHatHead = params.qHatOutOptional;
+            kHatHead = params.kHatOutOptional;
+        } else {
+            qHatHead = executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND);
+            kHatHead = executorPtr->AllocTensor(MakeShape({1}), DataType::DT_BF16, Format::FORMAT_ND);
+            qRstdArg = executorPtr->AllocTensor(MakeShape({1}), DataType::DT_FLOAT, Format::FORMAT_ND);
+            kRstdArg = executorPtr->AllocTensor(MakeShape({1}), DataType::DT_FLOAT, Format::FORMAT_ND);
+        }
         GDN_STAGE_CHECK(qHead != nullptr && kHead != nullptr && vHead != nullptr &&
-                            gBht != nullptr && betaBht != nullptr &&
-                            params.oOut != nullptr && finalState != nullptr &&
-                            gCumsumPlaceholder != nullptr &&
-                            aPlaceholder != nullptr,
+                            gBht != nullptr && betaBht != nullptr && finalState != nullptr &&
+                            gCumsumArg != nullptr && aArg != nullptr && betaArg != nullptr &&
+                            hArg != nullptr && qHatHead != nullptr && kHatHead != nullptr &&
+                            qRstdArg != nullptr && kRstdArg != nullptr,
                         169114);
 
-        // The public beta slot is FP32. Chunk32 keeps its BF16 beta in the
-        // unused a_storage slot and its FP32 g in raw_g. oOut stays BSND.
         auto chunk32Result = l0op::ChunkGatedDeltaRuleFwd(
             qHead, kHead, vHead, gBht, betaBht, gBht, nullptr,
-            params.initialStateOptional, params.cuSeqlensOptional,
-            params.chunkIndicesOptional, true,
-            CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32, params.scale, false,
-            params.oOut, finalState, gCumsumPlaceholder, aPlaceholder,
-            0, 0, 0, params.stateVFirst, params.allowNegEigval, executorPtr);
-        GDN_STAGE_CHECK(chunk32Result[0] != nullptr &&
-                            chunk32Result[1] != nullptr,
-                        169115);
+            params.initialStateOptional, params.cuSeqlensOptional, params.chunkIndicesOptional,
+            true, CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32, params.scale, exportGA,
+            params.oOut, finalState, gCumsumArg, aArg,
+            0, 0, 0, params.stateVFirst, params.allowNegEigval,
+            qHatHead, kHatHead, qRstdArg, kRstdArg, exportL2,
+            hArg, exportH, betaArg, exportBeta, executorPtr);
+        GDN_STAGE_CHECK(chunk32Result[0] != nullptr && chunk32Result[1] != nullptr, 169115);
+
+        if (exportL2 && sequenceMajor) {
+            const aclTensor *qHatPublic = TransposeContiguous(qHatHead, {0, 2, 1, 3}, executorPtr);
+            const aclTensor *kHatPublic = TransposeContiguous(kHatHead, {0, 2, 1, 3}, executorPtr);
+            CHECK_RET(ViewCopyIfPresent(qHatPublic, params.qHatOutOptional, executorPtr) == ACLNN_SUCCESS,
+                      ACLNN_ERR_INNER_NULLPTR);
+            CHECK_RET(ViewCopyIfPresent(kHatPublic, params.kHatOutOptional, executorPtr) == ACLNN_SUCCESS,
+                      ACLNN_ERR_INNER_NULLPTR);
+        }
+        if (exportGA) {
+            const aclTensor *gPublic = TransposeContiguous(gCumsumArg, {0, 2, 1}, executorPtr);
+            CHECK_RET(ViewCopyIfPresent(gPublic, params.gCumsumOutOptional, executorPtr) == ACLNN_SUCCESS,
+                      ACLNN_ERR_INNER_NULLPTR);
+        }
+        if (exportBeta) {
+            const aclTensor *betaPublic = TransposeContiguous(betaArg, {0, 2, 1}, executorPtr);
+            CHECK_RET(ViewCopyIfPresent(betaPublic, params.betaEffOutOptional, executorPtr) == ACLNN_SUCCESS,
+                      ACLNN_ERR_INNER_NULLPTR);
+        }
 
         *workspaceSize = uniqueExecutor->GetWorkspaceSize();
         uniqueExecutor.ReleaseTo(executor);

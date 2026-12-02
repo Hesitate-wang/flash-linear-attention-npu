@@ -471,6 +471,38 @@ __aicore__ inline void RunPhase6(
     }
 }
 
+__attribute__((noinline)) __aicore__ void RunSparseKey64(
+    const GdnChunk64Sparse::PhaseArgs &args, GM_ADDR tiling)
+{
+    GET_TILING_DATA_WITH_STRUCT(GdnChunk64Sparse::FusedTilingData, fusedTiling, tiling);
+    GdnChunk64Sparse::RunSparsePipeline(args, fusedTiling);
+}
+
+__attribute__((noinline)) __aicore__ void RunChunk32Kernel(
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR raw_g, GM_ADDR a_storage,
+    GM_ADDR initial_state, GM_ADDR cu_seqlens,
+    GM_ADDR o, GM_ADDR final_state, GM_ADDR g_cumsum_bth, GM_ADDR A,
+    GM_ADDR q_hat, GM_ADDR k_hat, GM_ADDR q_rstd, GM_ADDR k_rstd,
+    GM_ADDR h, GM_ADDR beta_eff, GM_ADDR tiling)
+{
+    GET_TILING_DATA_WITH_STRUCT(ChunkGatedDeltaRuleFwd32TilingData, chunk32Tiling, tiling);
+    const bool fastInfer = chunk32Tiling.stateVFirst == 0 && chunk32Tiling.allowNegEigval == 0 &&
+                           (chunk32Tiling.seqNum & 0xf0000000u) == 0;
+    if (fastInfer) {
+        GdnFwd32::Kernel<true> op;
+        op.Init(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
+                o, final_state, g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff,
+                chunk32Tiling);
+        op.Process();
+    } else {
+        GdnFwd32::Kernel<false> op;
+        op.Init(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
+                o, final_state, g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff,
+                chunk32Tiling);
+        op.Process();
+    }
+}
+
 } // namespace
 } // namespace GDN
 
@@ -485,22 +517,18 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd(
     REGISTER_TILING_DEFAULT(GDN::Arch35ChunkGatedDeltaRuleFwdTrailer);
     if (TILING_KEY_IS(64)) {
         KERNEL_TASK_TYPE(64, KERNEL_TYPE_MIX_AIC_1_2);
-        GET_TILING_DATA_WITH_STRUCT(GdnChunk64Sparse::FusedTilingData, fusedTiling, tiling);
         const GdnChunk64Sparse::PhaseArgs args{
             q, k, v, raw_g, beta, a_log, dt_bias, cu_seqlens, chunk_indices,
             g_cumsum_bth, nullptr, nullptr, A, q_hat, k_hat, q_rstd, k_rstd, beta_eff,
             h, nullptr, o, initial_state, final_state, workspace};
         // RunSparsePipeline dispatches one producer and one consumer group per
         // chain, paired on adjacent cores (2g, 2g+1) for L2 locality.
-        GdnChunk64Sparse::RunSparsePipeline(args, fusedTiling);
+        RunSparseKey64(args, tiling);
     } else if (TILING_KEY_IS(32)) {
         KERNEL_TASK_TYPE(32, KERNEL_TYPE_MIX_AIC_1_2);
-        GET_TILING_DATA_WITH_STRUCT(
-            ChunkGatedDeltaRuleFwd32TilingData, chunk32Tiling, tiling);
-        GdnFwd32::Kernel op;
-        op.Init(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
-                o, final_state, chunk32Tiling);
-        op.Process();
+        RunChunk32Kernel(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
+                         o, final_state, g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd,
+                         h, beta_eff, tiling);
     } else if (TILING_KEY_IS(1)) {
         KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_2);
         GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes128>(

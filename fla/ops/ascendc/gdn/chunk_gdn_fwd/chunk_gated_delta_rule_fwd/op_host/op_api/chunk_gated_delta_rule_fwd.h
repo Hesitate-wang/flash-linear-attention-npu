@@ -58,6 +58,23 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     aclOpExecutor *executor,
     const ChunkGatedDeltaRuleFwdPrepareArgs *prepare = nullptr);
 
+// upstream/main-compatible overload used by the chunk32 ACLNN path.
+const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
+    const aclTensor *q, const aclTensor *k, const aclTensor *v,
+    const aclTensor *beta, const aclTensor *aStorage, const aclTensor *rawG,
+    const aclTensor *gkOptional, const aclTensor *initialStateOptional,
+    const aclIntArray *cuSeqlensOptional, const aclIntArray *chunkIndicesOptional,
+    bool outputFinalState, int64_t chunkSize, double scale, bool outputGCumsum,
+    const aclTensor *oOut, const aclTensor *finalStateOut,
+    const aclTensor *gCumsumBthOut, const aclTensor *aOut,
+    int64_t rawGLayout, int64_t qkvLayout, int64_t oLayout,
+    bool stateVFirst, bool allowNegEigval,
+    const aclTensor *qHatOut, const aclTensor *kHatOut,
+    const aclTensor *qRstdOut, const aclTensor *kRstdOut,
+    bool isOutL2norm, const aclTensor *hOut, bool outputH,
+    const aclTensor *betaEffOut, bool outputBetaEff,
+    aclOpExecutor *executor);
+
 } // namespace l0op
 
 #endif // OP_API_INC_CHUNK_GATED_DELTA_RULE_FWD_H

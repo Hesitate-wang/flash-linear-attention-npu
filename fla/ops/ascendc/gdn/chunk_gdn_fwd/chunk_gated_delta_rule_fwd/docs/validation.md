@@ -29,7 +29,7 @@ The launch contains `2 * min(chainCount, AIC/2)` groups. When chains outnumber t
 | BF16 NZ exchange layout | Both 32-row half bands, QExp/Kbg scaling reconstruction, Q/K workspace offsets | Passed |
 | Even/odd normalized prefetch | Every chain length from 1 through 64 | Both chunks issued at the even step with distinct MTE2 events; per-slot K release and tail waits fully paired |
 | Lightweight test scripts | Python 3.12 `py_compile` | Passed |
-| upstream/main chunk32 contract | Static comparison of OpDef input/output/attribute order and the public ACLNN header | Passed; main prefix retained, sparse-private entries appended, chunk32 kernel unchanged |
+| upstream/main chunk32 contract | OpDef/ACLNN comparison plus main kernel/tiling integration | Host checks passed; main prefix retained, sparse-private entries appended, chunk64 keeps its local NZ store layout |
 | CPU-only lightweight cases | `dense-tail`, `varlen`, `varlen-empty` | CPU golden generation and logging completed; no device DUT was run |
 | Comparison helper | `compare_contract.py` | Passed |
 | Source whitespace | `git diff --check` | Passed |
@@ -48,6 +48,25 @@ The development host is macOS without `ccec`, `ascendc++`, an Ascend toolkit or 
 4. Run synchronization stress and MSS, focusing on owner-specific mode-4 flag routing, single KKT/QK UB backpressure, complete T readiness, APrime completion, preprocess/inverse UB aliases, three-slot gate/L1 lifetimes, odd-pair generation counts and flag drainage between successive passes.
 5. Verify that key-64 tiling launches exactly `2*min(chainCount,AIC/2)` groups and that multi-pass schedules cover every dense or varlen chain exactly once.
 6. Measure Producer and Consumer separately with warmup 5 and 20 samples. Record min/median/mean/max and compare against the previous implementation without treating host-side checks as performance evidence.
+
+## 2026-12-02 optional-export hot-path regression and recovery
+
+Workload: Ascend 950, `B=1,Hk=Hv=1,T=8192,K=V=128,chunk=64`, default public output is only `o/final_state`. The measurements below are device results from the user's server, not from the macOS development host.
+
+| Implementation stage | End-to-end | Main signal |
+|---|---:|---|
+| Restored `74df471f` baseline | about 314–317 us | Reference |
+| Export logic inline in default hot functions | 348 us | Consumer VEC stayed flat, Scalar and I-cache increased, MTE2 lost overlap |
+| Export helpers marked `noinline` | about 327 us | Improved, but Consumer Scalar/I-cache remained above baseline |
+| Compile-time `WriteH` role dispatch once per pass | about 320 us | Accepted by the user as matching the baseline |
+
+Rules established by this A/B sequence:
+
+1. A runtime-false export branch is not free: its inlined conversion, addressing and synchronization code can change register allocation and delay MTE2 issue.
+2. `noinline` is only a partial isolation tool. A potential call in a hot function can still affect the surrounding calling convention and live ranges.
+3. Optional exports should be removed from the default specialization with `if constexpr`, dispatched at pass/role granularity. Do not instantiate the export call in the default hot loop.
+4. Assign exports to the role that already produces the data: Producer owns Q/K, g_cumsum, beta_eff and A; Consumer owns h and final_state.
+5. Deferred UB releases remain per parity/modulo slot and are drained at pass exit. The V-to-MTE3 visibility wait is separate from the later buffer-reuse wait and must not be removed.
 
 ## 2026-11-23 bare-run O precision localization
 

@@ -274,6 +274,19 @@ __aicore__ inline void StoreNzEvenOdd64(__ubuf__ bfloat16_t *nz, uint32_t row,
     StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(nz + row * 16, lo, kChunk, m128);
 }
 
+// Chunk64 uses tight 32-row NZ panels. Main's chunk32 StoreNzEvenOdd pads each
+// panel for its own bank layout, so keep a layout-compatible local helper.
+__aicore__ inline void StoreNzEvenOdd32(__ubuf__ bfloat16_t *nz, uint32_t row,
+                                        RegTensor<float> &even, RegTensor<float> &odd,
+                                        MaskReg &m16, MaskReg &m128)
+{
+    RegTensor<bfloat16_t> lo, hi;
+    Cast<bfloat16_t, float, GdnFwd32::kCastB322B16>(lo, even, m16);
+    Cast<bfloat16_t, float, GdnFwd32::kCastB322B16Hi>(hi, odd, m16);
+    Or((RegTensor<uint16_t> &)lo, (RegTensor<uint16_t> &)lo, (RegTensor<uint16_t> &)hi, m16);
+    StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(nz + row * 16, lo, kHalfRows, m128);
+}
+
 __aicore__ inline void NormalizeRowsNzVF(LocalTensor<bfloat16_t> &input,
                                          LocalTensor<bfloat16_t> &nzOutput,
                                          LocalTensor<float> &rstd)
@@ -328,7 +341,7 @@ __aicore__ inline void ScaleVbNzVF(LocalTensor<bfloat16_t> &v,
             LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, b + firstRow + row);
             Mul(even, even, scale, all);
             Mul(odd, odd, scale, all);
-            GdnFwd32::StoreNzEvenOdd(nz, row, even, odd, m16, m128);
+            StoreNzEvenOdd32(nz, row, even, odd, m16, m128);
         }
     }
 }
@@ -660,7 +673,7 @@ __aicore__ inline void QHatExpNzVF(LocalTensor<bfloat16_t> &qHat,
             LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, e + firstRow + row);
             Mul(even, even, scale, all);
             Mul(odd, odd, scale, all);
-            GdnFwd32::StoreNzEvenOdd(nz, row, even, odd, m16, m128);
+            StoreNzEvenOdd32(nz, row, even, odd, m16, m128);
         }
     }
 }
@@ -690,7 +703,7 @@ __aicore__ inline void KHatKbgNzVF(LocalTensor<bfloat16_t> &kHat,
             Muls(scale, scale, -1.0f, all);
             Mul(even, even, scale, all);
             Mul(odd, odd, scale, all);
-            GdnFwd32::StoreNzEvenOdd(nz, row, even, odd, m16, m128);
+            StoreNzEvenOdd32(nz, row, even, odd, m16, m128);
         }
     }
 }

@@ -129,4 +129,34 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     return {oOut, finalStateOut, gCumsumBthOut, aOut};
 }
 
+// Adapt the main-shaped chunk32 call to the existing launcher mapper. The
+// generic host dispatcher selects chunk32 before inspecting fused_prepare.
+const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
+    const aclTensor *q, const aclTensor *k, const aclTensor *v,
+    const aclTensor *beta, const aclTensor *aStorage, const aclTensor *rawG,
+    const aclTensor *gkOptional, const aclTensor *initialStateOptional,
+    const aclIntArray *cuSeqlensOptional, const aclIntArray *chunkIndicesOptional,
+    bool outputFinalState, int64_t chunkSize, double scale, bool outputGCumsum,
+    const aclTensor *oOut, const aclTensor *finalStateOut,
+    const aclTensor *gCumsumBthOut, const aclTensor *aOut,
+    int64_t rawGLayout, int64_t qkvLayout, int64_t oLayout,
+    bool stateVFirst, bool allowNegEigval,
+    const aclTensor *qHatOut, const aclTensor *kHatOut,
+    const aclTensor *qRstdOut, const aclTensor *kRstdOut,
+    bool isOutL2norm, const aclTensor *hOut, bool outputH,
+    const aclTensor *betaEffOut, bool outputBetaEff,
+    aclOpExecutor *executor)
+{
+    const ChunkGatedDeltaRuleFwdPrepareArgs args{
+        nullptr, nullptr, qHatOut, kHatOut, qRstdOut, kRstdOut, betaEffOut, hOut,
+        nullptr, nullptr, nullptr, nullptr, true, false, true,
+        outputGCumsum, outputH, isOutL2norm};
+    return ChunkGatedDeltaRuleFwd(
+        q, k, v, beta, aStorage, rawG, gkOptional, initialStateOptional,
+        cuSeqlensOptional, chunkIndicesOptional, outputFinalState, chunkSize, scale,
+        outputGCumsum, oOut, finalStateOut, gCumsumBthOut, aOut,
+        rawGLayout, qkvLayout, oLayout, stateVFirst, allowNegEigval,
+        executor, &args);
+}
+
 } // namespace l0op

@@ -113,8 +113,8 @@ def parse_args() -> argparse.Namespace:
     if args.dump_aprime or args.dump_ol or args.dump_os or args.dump_scalars:
         parser.error("debug dump modes are disabled; only o/final_state are compared")
     if args.chunk_size == 32:
-        if args.no_qk_l2norm or args.disable_recompute or args.return_intermediate_states:
-            parser.error("the retained chunk32 kernel does not export intermediate outputs")
+        if args.no_qk_l2norm:
+            parser.error("chunk_size=32 requires use_qk_l2norm_in_kernel=True")
         if args.compare_chain:
             parser.error("chunk_size=32 does not support the Prepare reference chain")
         if args.use_exp2:
@@ -402,15 +402,14 @@ def run_one(base_args: argparse.Namespace, name: str) -> bool:
             keep = {"o"}
             if config["final_state"]:
                 keep.add("final_state")
-            if config["chunk_size"] != 32:
-                if config["disable_recompute"]:
-                    keep.update(("g_cumsum", "A", "q_hat", "k_hat"))
-                    if config.get("qk_l2norm", True):
-                        keep.update(("q_rstd", "k_rstd"))
-                if config["return_intermediate_states"]:
-                    keep.add("h")
-                if config["beta_sigmoid"]:
-                    keep.add("beta_eff")
+            if config["disable_recompute"]:
+                keep.update(("g_cumsum", "A", "q_hat", "k_hat"))
+                if config.get("qk_l2norm", True):
+                    keep.update(("q_rstd", "k_rstd"))
+            if config["return_intermediate_states"]:
+                keep.add("h")
+            if config["beta_sigmoid"]:
+                keep.add("beta_eff")
             expected = {name: tensor for name, tensor in expected.items() if name in keep}
         else:
             logger.info("CPU golden skipped (compare_cpu=false)")
@@ -488,7 +487,7 @@ def run_one(base_args: argparse.Namespace, name: str) -> bool:
                     chunk_size=32, use_exp2=False,
                     use_qk_l2norm_in_kernel=True,
                     use_beta_sigmoid_in_kernel=True,
-                    disable_recompute=False, **common)
+                    disable_recompute=config["disable_recompute"], **common)
             return ascendc.chunk_gated_delta_rule_fwd(
                 npu_inputs["q"], npu_inputs["k"], npu_inputs["v"],
                 npu_inputs["g"], npu_inputs["beta"],

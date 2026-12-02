@@ -3191,11 +3191,6 @@ def npu_chunk_gated_delta_rule_fwd(
                 "chunk_size=32 requires use_exp2=False, "
                 "use_qk_l2norm_in_kernel=True and use_beta_sigmoid_in_kernel=True."
             )
-        if disable_recompute or return_intermediate_states:
-            raise ValueError(
-                "chunk_size=32 does not export g_cumsum, A or intermediate states; "
-                "set disable_recompute=False and return_intermediate_states=False."
-            )
         if initial_state is not None and initial_state.dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("chunk_size=32 initial_state must be bfloat16 or float32.")
     scale = _optional_float(scale, float(k_dim) ** -0.5)
