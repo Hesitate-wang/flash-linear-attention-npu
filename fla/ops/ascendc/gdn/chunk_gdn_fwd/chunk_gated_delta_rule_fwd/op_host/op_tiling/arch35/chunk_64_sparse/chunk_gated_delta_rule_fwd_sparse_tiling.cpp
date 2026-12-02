@@ -164,29 +164,45 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdSparse(gert::TilingContext *conte
                 OP_LOGE("ChunkGatedDeltaRuleFwd", "Sparse key64 requires AIC cores."),
                 return ge::GRAPH_FAILED);
 
-    const bool betaSigmoid = SparseBool(attrs, 12);
-    const bool writeH = SparseBool(attrs, 14);
-    for (size_t index : {size_t(9), size_t(10), size_t(11), size_t(12), size_t(13)}) {
+    // Match upstream/main's public switches without exporting anything in the
+    // default o/final_state path. Sparse-only attributes follow the main prefix.
+    const bool betaSigmoid = SparseBool(attrs, 15);
+    const bool *useQkL2normAttr = attrs->GetAttrPointer<bool>(13);
+    // Historical fused calls always normalized Q/K; only an explicit false
+    // selects raw operands.
+    const bool useQkL2norm = useQkL2normAttr == nullptr || *useQkL2normAttr;
+    const bool writeQHat = SparseBool(attrs, 9);
+    const bool writeH = SparseBool(attrs, 10);
+    const bool writeBetaEff = SparseBool(attrs, 11);
+    const bool writeGCumsum = SparseBool(attrs, 3);
+    OP_CHECK_IF(writeQHat && !useQkL2norm,
+                OP_LOGE("ChunkGatedDeltaRuleFwd", "L2 exports require use_qk_l2norm=true."),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(writeBetaEff != betaSigmoid,
+                OP_LOGE("ChunkGatedDeltaRuleFwd", "output_beta_eff must match use_beta_sigmoid."),
+                return ge::GRAPH_FAILED);
+    for (size_t index : {size_t(8), size_t(9)}) {
         OP_CHECK_IF(context->GetOutputShape(index) == nullptr,
                     OP_LOGE("ChunkGatedDeltaRuleFwd", "Missing fused output %zu.", index),
                     return ge::GRAPH_FAILED);
     }
-    OP_CHECK_IF(!SparseShapeTolerant(context->GetOutputShape(10), {batch, hv, tokens, 128}) ||
-                    !SparseShapeTolerant(context->GetOutputShape(11), {batch, hv, tokens, 128}) ||
-                    !SparseShapeTolerant(context->GetOutputShape(13), {batch, hv, tokens}) ||
-                    (betaSigmoid && !SparseShapeTolerant(context->GetOutputShape(8), {batch, hv, tokens})),
-                OP_LOGE("ChunkGatedDeltaRuleFwd", "Fused intermediate output shape mismatch."),
+    OP_CHECK_IF(writeQHat &&
+                    (!SparseShapeTolerant(context->GetOutputShape(4), {batch, hk, tokens, 128}) ||
+                     !SparseShapeTolerant(context->GetOutputShape(5), {batch, hk, tokens, 128}) ||
+                     !SparseShapeTolerant(context->GetOutputShape(6), {batch, hk, tokens}) ||
+                     !SparseShapeTolerant(context->GetOutputShape(7), {batch, hk, tokens})),
+                OP_LOGE("ChunkGatedDeltaRuleFwd", "Fused Q/K L2Norm output shape mismatch."),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(writeBetaEff && !SparseShapeTolerant(context->GetOutputShape(9), {batch, hv, tokens}),
+                OP_LOGE("ChunkGatedDeltaRuleFwd", "Fused beta_eff output shape mismatch."),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(writeGCumsum && !SparseShapeTolerant(context->GetOutputShape(2), {batch, hv, tokens}),
+                OP_LOGE("ChunkGatedDeltaRuleFwd", "Fused g_cumsum output shape mismatch."),
                 return ge::GRAPH_FAILED);
     const int64_t hChunks = varlen ? static_cast<int64_t>(chunkCount)
                                    : static_cast<int64_t>(chunkCount) / batch;
-    OP_CHECK_IF(writeH && !SparseShapeTolerant(context->GetOutputShape(9), {batch, hChunks, hv, 128, 128}),
+    OP_CHECK_IF(writeH && !SparseShapeTolerant(context->GetOutputShape(8), {batch, hChunks, hv, 128, 128}),
                 OP_LOGE("ChunkGatedDeltaRuleFwd", "Invalid h output shape."),
-                return ge::GRAPH_FAILED);
-    OP_CHECK_IF(!SparseShapeTolerant(context->GetOutputShape(4), {batch, hk, tokens, 128}) ||
-                    !SparseShapeTolerant(context->GetOutputShape(5), {batch, hk, tokens, 128}) ||
-                    !SparseShapeTolerant(context->GetOutputShape(6), {batch, hk, tokens}) ||
-                    !SparseShapeTolerant(context->GetOutputShape(7), {batch, hk, tokens}),
-                OP_LOGE("ChunkGatedDeltaRuleFwd", "Invalid norm output shape."),
                 return ge::GRAPH_FAILED);
 
     ChunkGatedDeltaRuleFwdPipelinePlan plan{};
@@ -220,9 +236,13 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdSparse(gert::TilingContext *conte
                       context->GetOptionalInputShape(11) != nullptr;
     td.betaSigmoid = betaSigmoid;
     td.allowNegEigval = SparseBool(attrs, 8);
-    td.useExp2 = SparseBool(attrs, 11);
-    td.outputA = SparseBool(attrs, 13);
+    td.useExp2 = SparseBool(attrs, 14);
+    td.outputA = SparseBool(attrs, 16);
     td.writeH = writeH;
+    td.useQkL2norm = useQkL2norm ? 1U : 0U;
+    td.writeQHat = writeQHat ? 1U : 0U;
+    td.writeGCumsum = writeGCumsum ? 1U : 0U;
+    td.writeBetaEff = writeBetaEff ? 1U : 0U;
     td.storeFinalState = SparseBool(attrs, 0);
     td.stateVFirst = SparseBool(attrs, 7);
     td.varlen = varlen;

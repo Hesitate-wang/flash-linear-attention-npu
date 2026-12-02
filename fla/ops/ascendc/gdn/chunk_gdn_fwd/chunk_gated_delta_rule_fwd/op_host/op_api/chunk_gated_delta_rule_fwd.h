@@ -28,6 +28,7 @@ struct ChunkGatedDeltaRuleFwdPrepareArgs {
     bool useBetaSigmoid;
     bool outputA;
     bool outputH;
+    bool isOutL2norm;
 };
 
 const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(

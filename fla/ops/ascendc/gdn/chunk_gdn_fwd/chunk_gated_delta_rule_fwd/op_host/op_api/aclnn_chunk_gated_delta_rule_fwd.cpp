@@ -919,11 +919,16 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             params.aLogOptional, params.dtBiasOptional, qHat, kHat, qRstd, kRstd,
             betaEffBht, h, w, u, vNew, gCumsumBht, params.useQkL2norm,
             params.useExp2, betaEffBht != nullptr, params.aOutOptional != nullptr,
-            params.hOutOptional != nullptr};
+            params.hOutOptional != nullptr,
+            // Main's disable_recompute jointly requests g_cumsum/A and L2
+            // exports. The legacy wrapper allocates hats whenever L2 is on,
+            // so A presence distinguishes the public export request.
+            params.qHatOutOptional != nullptr && params.aOutOptional != nullptr};
         const auto result = l0op::ChunkGatedDeltaRuleFwd(
             qHead, kHead, vHead, betaBht, a, gRaw, nullptr,
             params.initialStateOptional, params.cuSeqlensOptional, params.chunkIndicesOptional,
-            outputFinalState, params.chunkSize, params.scale, false,
+            outputFinalState, params.chunkSize, params.scale,
+            params.gCumsumOutOptional != nullptr,
             params.oOut, finalState, gCumsumBht, a, 0, 0, 1,
             params.stateVFirst, params.allowNegEigval, executorPtr, &prepareArgs);
         GDN_STAGE_CHECK(result[0] != nullptr, 169104);

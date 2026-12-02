@@ -56,6 +56,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--beta-sigmoid", action="store_true")
     parser.add_argument("--allow-neg-eigval", action="store_true")
     parser.add_argument("--state-v-first", action="store_true")
+    parser.add_argument("--no-qk-l2norm", action="store_true",
+                        help="use_qk_l2norm_in_kernel=False: use raw q/k")
+    parser.add_argument("--disable-recompute", action="store_true",
+                        help="Request g_cumsum/A and available L2 outputs")
+    parser.add_argument("--return-intermediate-states", action="store_true",
+                        help="Request per-chunk h using main's [B,NT,Hv,...] layout")
     parser.add_argument("--no-initial-state", action="store_true")
     parser.add_argument("--no-final-state", action="store_true")
     parser.add_argument("--initial-dtype", choices=tuple(DTYPES), default="fp32")
@@ -107,6 +113,8 @@ def parse_args() -> argparse.Namespace:
     if args.dump_aprime or args.dump_ol or args.dump_os or args.dump_scalars:
         parser.error("debug dump modes are disabled; only o/final_state are compared")
     if args.chunk_size == 32:
+        if args.no_qk_l2norm or args.disable_recompute or args.return_intermediate_states:
+            parser.error("the retained chunk32 kernel does not export intermediate outputs")
         if args.compare_chain:
             parser.error("chunk_size=32 does not support the Prepare reference chain")
         if args.use_exp2:
@@ -149,6 +157,9 @@ def case_config(args: argparse.Namespace, name: str) -> dict:
         config["compare_chain"] = args.compare_chain
     if config["chunk_size"] == 32:
         config["beta_sigmoid"] = True
+    config["qk_l2norm"] = not args.no_qk_l2norm
+    config["disable_recompute"] = bool(args.disable_recompute)
+    config["return_intermediate_states"] = bool(args.return_intermediate_states)
     config["initial_state"] = not args.no_initial_state
     config["final_state"] = not args.no_final_state
     return config
@@ -204,10 +215,16 @@ def make_inputs(config: dict, cu: tuple[int, ...] | None) -> dict:
 
 def effective_inputs(inputs: dict, config: dict) -> dict:
     q, k = inputs["q"], inputs["k"]
-    q_rstd = torch.rsqrt(q.float().square().sum(dim=-1) + 1e-6)
-    k_rstd = torch.rsqrt(k.float().square().sum(dim=-1) + 1e-6)
-    q_hat = (q.float() * q_rstd.unsqueeze(-1)).to(torch.bfloat16)
-    k_hat = (k.float() * k_rstd.unsqueeze(-1)).to(torch.bfloat16)
+    if config.get("qk_l2norm", True):
+        q_rstd = torch.rsqrt(q.float().square().sum(dim=-1) + 1e-6)
+        k_rstd = torch.rsqrt(k.float().square().sum(dim=-1) + 1e-6)
+        q_hat = (q.float() * q_rstd.unsqueeze(-1)).to(torch.bfloat16)
+        k_hat = (k.float() * k_rstd.unsqueeze(-1)).to(torch.bfloat16)
+    else:
+        q_rstd = None
+        k_rstd = None
+        q_hat = q
+        k_hat = k
     beta = inputs["beta"].float()
     if config["beta_sigmoid"]:
         beta = torch.sigmoid(beta)
@@ -382,11 +399,19 @@ def run_one(base_args: argparse.Namespace, name: str) -> bool:
             expected = golden(inputs, config, cu)
             summary["golden_seconds"] = time.perf_counter() - golden_started
             logger.info("CPU golden finished seconds=%.6f", summary["golden_seconds"])
-            if config["chunk_size"] == 32:
-                for name in ("g_cumsum", "A", "h"):
-                    expected.pop(name, None)
-            expected = {name: tensor for name, tensor in expected.items()
-                        if name == "o" or (name == "final_state" and config["final_state"])}
+            keep = {"o"}
+            if config["final_state"]:
+                keep.add("final_state")
+            if config["chunk_size"] != 32:
+                if config["disable_recompute"]:
+                    keep.update(("g_cumsum", "A", "q_hat", "k_hat"))
+                    if config.get("qk_l2norm", True):
+                        keep.update(("q_rstd", "k_rstd"))
+                if config["return_intermediate_states"]:
+                    keep.add("h")
+                if config["beta_sigmoid"]:
+                    keep.add("beta_eff")
+            expected = {name: tensor for name, tensor in expected.items() if name in keep}
         else:
             logger.info("CPU golden skipped (compare_cpu=false)")
         if config["cpu_only"]:
@@ -452,7 +477,7 @@ def run_one(base_args: argparse.Namespace, name: str) -> bool:
                 scale=config["scale"],
                 allow_neg_eigval=config["allow_neg_eigval"],
                 state_v_first=config["state_v_first"],
-                return_intermediate_states=False,
+                return_intermediate_states=config["return_intermediate_states"],
                 layout="BNSD",
             )
             if config["chunk_size"] == 32:
@@ -468,9 +493,9 @@ def run_one(base_args: argparse.Namespace, name: str) -> bool:
                 npu_inputs["q"], npu_inputs["k"], npu_inputs["v"],
                 npu_inputs["g"], npu_inputs["beta"],
                 chunk_size=64, use_exp2=config["use_exp2"],
-                use_qk_l2norm_in_kernel=True,
+                use_qk_l2norm_in_kernel=config["qk_l2norm"],
                 use_beta_sigmoid_in_kernel=config["beta_sigmoid"],
-                disable_recompute=False, **common)
+                disable_recompute=config["disable_recompute"], **common)
 
         for index in range(config["warmup"]):
             logger.info("warmup %d started", index)
@@ -504,7 +529,7 @@ def run_one(base_args: argparse.Namespace, name: str) -> bool:
             logger.info("scalar debug actual=%s expected=%s", scalar_values, expected_scalars)
         output_stats = {}
         for tensor_name, tensor in actual.items():
-            if tensor is not None and (tensor_name == "o" or tensor_name == "final_state"):
+            if tensor is not None:
                 output_stats[tensor_name] = tensor_stats(tensor)
                 logger.info("DUT output %s %s", tensor_name, json.dumps(output_stats[tensor_name]))
         summary["output_stats"] = output_stats
@@ -526,8 +551,19 @@ def run_one(base_args: argparse.Namespace, name: str) -> bool:
             from npu_chain_reference import run_npu_chain
             chain_outputs = run_npu_chain(ascendc, inputs, config, cu, chunk_indices, logger)
             chain_timings = chain_outputs.pop("_timings")
+            chain_keep = {"o"}
+            if config["final_state"]:
+                chain_keep.add("final_state")
+            if config["disable_recompute"]:
+                chain_keep.update(("g_cumsum", "A", "q_hat", "k_hat"))
+                if config.get("qk_l2norm", True):
+                    chain_keep.update(("q_rstd", "k_rstd"))
+            if config["return_intermediate_states"]:
+                chain_keep.add("h")
+            if config["beta_sigmoid"]:
+                chain_keep.add("beta_eff")
             chain_outputs = {name: tensor for name, tensor in chain_outputs.items()
-                             if name == "o" or (name == "final_state" and config["final_state"])}
+                             if name in chain_keep and tensor is not None}
             summary["chain_timings"] = chain_timings
             chain_stats = {}
             for tensor_name, tensor in chain_outputs.items():

@@ -86,48 +86,42 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     const aclTensor *kRstd = fusedPrepare ? prepare->kRstd : nullptr;
     const aclTensor *betaEff = fusedPrepare ? prepare->betaEff : nullptr;
     const aclTensor *h = fusedPrepare ? prepare->h : nullptr;
-    const aclTensor *w = fusedPrepare ? prepare->w : nullptr;
-    const aclTensor *u = fusedPrepare ? prepare->u : nullptr;
-    const aclTensor *vNew = fusedPrepare ? prepare->vNew : nullptr;
-    const aclTensor *gCumsumBht = fusedPrepare ? prepare->gCumsumBht : nullptr;
     if (fusedPrepare) {
-        // GE packs null optional outputs into earlier slots, which would shift
-        // h/w/u/v_new/g_cumsum_bht off their declared indices 9..13 (the Prepare
-        // l0op documents the same pitfall). Occupy every null optional slot
-        // with a dummy; the kernel only writes these outputs when the matching
-        // feature flag is on, and then the caller supplies real tensors.
+        // GE packs null optional outputs into earlier slots. Occupy every null
+        // optional slot with a dummy so h/beta_eff remain at main indices 8/9.
         op::Shape dummyShape;
         dummyShape.SetDimNum(1);
         dummyShape.SetDim(0, 1);
         const DataType ioDtype = q->GetDataType();
-        const aclTensor **slots[] = {&qHat, &kHat, &h, &w, &u, &vNew};
+        const aclTensor **slots[] = {&qHat, &kHat, &h};
         for (const aclTensor **slot : slots) {
             if (*slot == nullptr) {
                 *slot = executor->AllocTensor(dummyShape, ioDtype, Format::FORMAT_ND);
             }
         }
-        const aclTensor **fp32Slots[] = {&qRstd, &kRstd, &betaEff, &gCumsumBht};
+        const aclTensor **fp32Slots[] = {&qRstd, &kRstd, &betaEff};
         for (const aclTensor **slot : fp32Slots) {
             if (*slot == nullptr) {
                 *slot = executor->AllocTensor(dummyShape, DataType::DT_FLOAT, Format::FORMAT_ND);
             }
         }
         if (qHat == nullptr || kHat == nullptr || qRstd == nullptr || kRstd == nullptr ||
-            betaEff == nullptr || h == nullptr || w == nullptr || u == nullptr ||
-            vNew == nullptr || gCumsumBht == nullptr) {
+            betaEff == nullptr || h == nullptr) {
             OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "Create optional output placeholder failed.");
             return {nullptr, nullptr, nullptr, nullptr};
         }
     }
+    const bool isOutL2norm = fusedPrepare && prepare->isOutL2norm;
+    const bool outputBetaEff = fusedPrepare && prepare->betaEff != nullptr;
     const aclError ret = ADD_TO_LAUNCHER_LIST_AICORE(
         ChunkGatedDeltaRuleFwd,
         OP_INPUT(q, k, v, beta, aStorage, rawG, gkOptional, initialStateOptional,
                  cuSeqlens, chunkIndices, aLog, dtBias),
         OP_OUTPUT(oOut, finalStateOut, gCumsumBthOut, aOut,
-                  qHat, kHat, qRstd, kRstd, betaEff, h, w, u, vNew, gCumsumBht),
+                  qHat, kHat, qRstd, kRstd, h, betaEff),
         OP_ATTR(outputFinalState, chunkSize, scale, outputGCumsum, rawGLayout, qkvLayout, oLayout,
-                stateVFirst, allowNegEigval, fusedPrepare, useQkL2norm, useExp2,
-                useBetaSigmoid, outputA, outputH));
+                stateVFirst, allowNegEigval, isOutL2norm, outputH, outputBetaEff,
+                fusedPrepare, useQkL2norm, useExp2, useBetaSigmoid, outputA));
     if (ret != ACLNN_SUCCESS) {
         OP_LOGE(ACLNN_ERR_PARAM_INVALID, "ADD_TO_LAUNCHER_LIST_AICORE ChunkGatedDeltaRuleFwd failed.");
         return {nullptr, nullptr, nullptr, nullptr};

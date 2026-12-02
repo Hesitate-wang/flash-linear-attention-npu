@@ -59,15 +59,14 @@ A5 依次调度 `ChunkGatedDeltaRuleFwdPrepare`、`ChunkFwdH` 和 `ChunkFwdO`，
 
 Python 稳定入口固定返回
 `(o, final_state, g_cumsum, A, beta_eff, h, q_hat, k_hat, q_rstd, k_rstd)` 十元组。
-启用 `use_qk_l2norm_in_kernel` 时，q_hat/k_hat 为归一化结果，shape/layout/dtype 与输入一致，
-q_rstd/k_rstd 为 FP32 `[B,Hk,T]`，不随 layout 改变；关闭时 q_hat/k_hat 分别为原始 q/k
-对象的别名（不分配、不复制），q_rstd/k_rstd 为 None。新增四项不受 disable_recompute 控制。
-旧六项解包调用需要迁移。rstd 的头数为 Hk，不扩展到 Hv；变长模式使用物理 batch/token 维度。
-`disable_recompute=True` 时导出 g_cumsum/A，否则这两项为 None。
+`disable_recompute` 同时决定 g_cumsum、A 和 q_hat、k_hat、两个 rstd。为 `false` 时这六项为 None。
+为 `true` 且核内做了 L2 时，q_hat/k_hat 是新分配的归一化结果，shape/layout/dtype 与输入一致，
+q_rstd/k_rstd 为 FP32 `[B,Hk,T]`，不随 layout 改变；关闭核内 L2 时，q_hat/k_hat 是原始 q/k 的别名，
+两个 rstd 为 None。旧六项解包调用需要迁移。rstd 的头数为 Hk，不扩展到 Hv；变长模式使用物理 batch/token 维度。
 `output_final_state`、`use_beta_sigmoid_in_kernel` 和 `return_intermediate_states`
-分别控制 final_state、beta_eff 和 h 是否为 None。
+分别控制 final_state、beta_eff 和 h 是否为 None，这三项不看 `disable_recompute`。
 h 的 shape 为 dense `[B,NT,Hv,K,V]`，带 cu_seqlens 的 packed 为 `[1,total_NT,Hv,K,V]`；
-`state_v_first=True` 时末两维为 `[V,K]`。A5 prepare 路径导出遵循此契约，旧融合路径仍不导出 h。
+`state_v_first=True` 时末两维为 `[V,K]`。A5 key64 sparse 路径按同一契约导出。
 
 `g/beta` 固定以 BSN 输入，在 ACLNN 内转为 BNS；任一输入为 FP32 时，
 另一个先提升为 FP32。两个输入均为主 dtype 时保留该 dtype，后续分支支持范围不变。

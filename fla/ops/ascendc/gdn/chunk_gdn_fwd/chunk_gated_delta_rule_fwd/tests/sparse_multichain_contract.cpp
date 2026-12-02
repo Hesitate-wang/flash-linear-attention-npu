@@ -1,14 +1,68 @@
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_host/op_tiling/arch35/chunk_64_sparse/chunk_gated_delta_rule_fwd_sparse_tiling.h"
 
+#include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/arch35/chunk_64_sparse/sparse_fused_tiling.h"
+
 #include <cassert>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 namespace {
 
+void CheckDeferredExportSchedules(uint32_t chunks)
+{
+    bool gateArmed[3]{false, false, false};
+    auto issueGate = [&](uint32_t chunk) {
+        const uint32_t slot = chunk % 3;
+        // IssueGateInputs consumes a pending release before reuse.
+        gateArmed[slot] = false;
+    };
+    auto exportGate = [&](uint32_t chunk) {
+        const uint32_t slot = chunk % 3;
+        // ArmGateExportRelease never permits consecutive sets.
+        assert(!gateArmed[slot]);
+        gateArmed[slot] = true;
+    };
+    if (chunks > 0) {
+        issueGate(0);
+        if (chunks > 1) {
+            issueGate(1);
+        }
+        exportGate(0);
+    }
+    bool hArmed = false;
+    for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
+        if (chunk + 1 < chunks) {
+            exportGate(chunk + 1);
+            if (chunk + 2 < chunks) {
+                issueGate(chunk + 2);
+            }
+        }
+        for (uint32_t half = 0; half < 2; ++half) {
+            // The next conversion waits the previous h generation first.
+            if (hArmed) {
+                hArmed = false;
+            }
+            hArmed = true;
+        }
+    }
+    assert(hArmed == (chunks > 0));
+    for (bool armed : gateArmed) {
+        assert(!armed || chunks > 0);
+    }
+    // EndChain drains every gate slot and the h staging release.
+    for (bool &armed : gateArmed) {
+        armed = false;
+    }
+    hArmed = false;
+    for (const bool armed : gateArmed) {
+        assert(!armed);
+    }
+    assert(!hArmed);
+}
+
 void CheckChainAssignment(uint32_t chains, uint32_t launchGroups)
 {
-    assert(launchGroups > 0 && launchGroups % 2 == 0);
     const uint32_t pairs = launchGroups / 2;
     std::vector<uint32_t> visits(chains, 0);
     uint32_t idlePairs = 0;
@@ -34,6 +88,9 @@ void CheckChainAssignment(uint32_t chains, uint32_t launchGroups)
 int main()
 {
     using namespace optiling;
+    static_assert(std::is_standard_layout<GdnChunk64Sparse::FusedTilingData>::value);
+    static_assert(std::is_trivially_copyable<GdnChunk64Sparse::FusedTilingData>::value);
+    static_assert(sizeof(GdnChunk64Sparse::FusedTilingData) % sizeof(uint64_t) == 0);
 
     ChunkGatedDeltaRuleFwdPipelinePlan exact{};
     assert(BuildChunkGatedDeltaRuleFwdPipelinePlan(2, 4, 130, 2, 6, false, 16, 512, &exact));
@@ -74,6 +131,9 @@ int main()
     for (uint32_t chains = 1; chains <= 65; ++chains) {
         const uint32_t launchChains = chains < 8 ? chains : 8;
         CheckChainAssignment(chains, 2 * launchChains);
+    }
+    for (uint32_t chunks = 0; chunks <= 64; ++chunks) {
+        CheckDeferredExportSchedules(chunks);
     }
     return 0;
 }

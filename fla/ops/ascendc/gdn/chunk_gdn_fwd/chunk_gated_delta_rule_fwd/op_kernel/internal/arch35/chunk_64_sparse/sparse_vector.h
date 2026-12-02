@@ -165,6 +165,21 @@ __aicore__ inline void CumsumEnergyVF(LocalTensor<float> &g,
     }
 }
 
+// Convert the log2-unit internal cumsum to the natural-unit public contract.
+__aicore__ inline void CumsumToNaturalVF(LocalTensor<float> &dst, LocalTensor<float> &src)
+{
+    __ubuf__ float *dAddr = reinterpret_cast<__ubuf__ float *>(dst.GetPhyAddr());
+    __ubuf__ float *sAddr = reinterpret_cast<__ubuf__ float *>(src.GetPhyAddr());
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        RegTensor<float> value;
+        LoadAlign(value, sAddr);
+        Muls(value, value, kSparseLn2, all);
+        StoreAlign(dAddr, value, all);
+    }
+}
+
 template <bool UseExp2>
 __aicore__ inline void EnergyVF(LocalTensor<float> &g,
                                 LocalTensor<float> &energy)
@@ -855,6 +870,25 @@ __aicore__ inline void Bf16PanelsToNd(LocalTensor<bfloat16_t> nd,
             LoadAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(
                 value, zAddr + static_cast<uint32_t>(row) * 16, 64, m128);
             StoreAlign(nAddr + static_cast<uint32_t>(row) * kDim, value, m128);
+        }
+    }
+}
+
+// Convert one 64x64 BF16 NZ state half to ND for optional public h export.
+__aicore__ inline void Bf16PanelsToNd64(LocalTensor<bfloat16_t> nd,
+                                        LocalTensor<bfloat16_t> nz)
+{
+    __ubuf__ bfloat16_t *nAddr = reinterpret_cast<__ubuf__ bfloat16_t *>(nd.GetPhyAddr());
+    __ubuf__ bfloat16_t *zAddr = reinterpret_cast<__ubuf__ bfloat16_t *>(nz.GetPhyAddr());
+    __VEC_SCOPE__
+    {
+        uint32_t n64 = 64;
+        MaskReg m64 = UpdateMask<bfloat16_t>(n64);
+        for (uint16_t row = 0; row < 64; ++row) {
+            RegTensor<bfloat16_t> value;
+            LoadAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(
+                value, zAddr + static_cast<uint32_t>(row) * 16, 64, m64);
+            StoreAlign(nAddr + static_cast<uint32_t>(row) * 64, value, m64);
         }
     }
 }

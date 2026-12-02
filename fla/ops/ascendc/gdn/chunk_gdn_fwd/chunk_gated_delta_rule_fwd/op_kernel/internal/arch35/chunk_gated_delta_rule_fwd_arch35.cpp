@@ -479,8 +479,7 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd(
     GM_ADDR gk, GM_ADDR initial_state, GM_ADDR cu_seqlens, GM_ADDR chunk_indices,
     GM_ADDR a_log, GM_ADDR dt_bias,
     GM_ADDR o, GM_ADDR final_state, GM_ADDR g_cumsum_bth, GM_ADDR A,
-    GM_ADDR q_hat, GM_ADDR k_hat, GM_ADDR q_rstd, GM_ADDR k_rstd, GM_ADDR beta_eff,
-    GM_ADDR h, GM_ADDR w, GM_ADDR u, GM_ADDR v_new, GM_ADDR g_cumsum_bht,
+    GM_ADDR q_hat, GM_ADDR k_hat, GM_ADDR q_rstd, GM_ADDR k_rstd, GM_ADDR h, GM_ADDR beta_eff,
     GM_ADDR workspace, GM_ADDR tiling)
 {
     REGISTER_TILING_DEFAULT(GDN::Arch35ChunkGatedDeltaRuleFwdTrailer);
@@ -489,8 +488,8 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd(
         GET_TILING_DATA_WITH_STRUCT(GdnChunk64Sparse::FusedTilingData, fusedTiling, tiling);
         const GdnChunk64Sparse::PhaseArgs args{
             q, k, v, raw_g, beta, a_log, dt_bias, cu_seqlens, chunk_indices,
-            g_cumsum_bht, w, u, A, q_hat, k_hat, q_rstd, k_rstd, beta_eff,
-            h, v_new, o, initial_state, final_state, workspace};
+            g_cumsum_bth, nullptr, nullptr, A, q_hat, k_hat, q_rstd, k_rstd, beta_eff,
+            h, nullptr, o, initial_state, final_state, workspace};
         // RunSparsePipeline dispatches one producer and one consumer group per
         // chain, paired on adjacent cores (2g, 2g+1) for L2 locality.
         GdnChunk64Sparse::RunSparsePipeline(args, fusedTiling);

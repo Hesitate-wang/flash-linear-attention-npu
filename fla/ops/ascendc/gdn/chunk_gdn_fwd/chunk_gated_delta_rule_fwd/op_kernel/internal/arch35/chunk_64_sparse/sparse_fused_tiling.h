@@ -39,6 +39,12 @@ struct FusedTilingData {
     uint32_t hasDtBias;
     uint32_t reserved;
     uint32_t writeH;
+    // Main-compatible public export switches. writeQHat covers q_hat/k_hat and
+    // both rstd tensors; useQkL2norm independently selects normalized/raw Q/K.
+    uint32_t useQkL2norm;
+    uint32_t writeQHat;
+    uint32_t writeGCumsum;
+    uint32_t writeBetaEff;
     uint32_t alignmentPadding;
 };
 

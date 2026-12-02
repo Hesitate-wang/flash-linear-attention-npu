@@ -62,17 +62,9 @@ public:
             .UnknownShapeFormat(formats);
         this->Output("k_rstd").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
             .UnknownShapeFormat(formats);
-        this->Output("beta_eff").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
-            .UnknownShapeFormat(formats);
         this->Output("h").ParamType(OPTIONAL).DataType(inputTypes).Format(formats)
             .UnknownShapeFormat(formats);
-        this->Output("w").ParamType(OPTIONAL).DataType(inputTypes).Format(formats)
-            .UnknownShapeFormat(formats);
-        this->Output("u").ParamType(OPTIONAL).DataType(inputTypes).Format(formats)
-            .UnknownShapeFormat(formats);
-        this->Output("v_new").ParamType(OPTIONAL).DataType(inputTypes).Format(formats)
-            .UnknownShapeFormat(formats);
-        this->Output("g_cumsum_bht").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
+        this->Output("beta_eff").ParamType(OPTIONAL).DataType(gateTypes).Format(formats)
             .UnknownShapeFormat(formats);
 
         this->Attr("output_final_state").AttrType(REQUIRED).Bool(false);
@@ -87,12 +79,16 @@ public:
         this->Attr("o_layout").AttrType(OPTIONAL).Int(0);
         this->Attr("state_v_first").AttrType(OPTIONAL).Bool(false);
         this->Attr("allow_neg_eigval").AttrType(OPTIONAL).Bool(false);
+        // Keep upstream/main's chunk32 attribute indices 9..11 unchanged.
+        this->Attr("is_out_l2norm").AttrType(OPTIONAL).Bool(false);
+        this->Attr("output_h").AttrType(OPTIONAL).Bool(false);
+        this->Attr("output_beta_eff").AttrType(OPTIONAL).Bool(false);
+        // Sparse key64-only attributes follow the upstream/main prefix.
         this->Attr("fused_prepare").AttrType(OPTIONAL).Bool(false);
         this->Attr("use_qk_l2norm").AttrType(OPTIONAL).Bool(false);
         this->Attr("use_exp2").AttrType(OPTIONAL).Bool(false);
         this->Attr("use_beta_sigmoid").AttrType(OPTIONAL).Bool(false);
         this->Attr("output_a").AttrType(OPTIONAL).Bool(false);
-        this->Attr("output_h").AttrType(OPTIONAL).Bool(false);
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)

@@ -44,6 +44,8 @@ constexpr int32_t kConsQReleaseEventIds[2] = {3, 4};
 // T uses IDs 0/1; APrime owns independent IDs because its LoadA is consumed
 // much later in RunCubeAfterWu.
 constexpr int32_t kConsAPrimeReleaseEventIds[2] = {2, 3};
+// Deferred gate-export releases use one MTE3->MTE2 event per modulo-3 slot.
+constexpr int32_t kConsGateExportReleaseEventIds[3] = {3, 4, 5};
 
 class ConsumerRole {
 public:
@@ -63,6 +65,15 @@ public:
         gmG_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args.rawG));
         gmBeta_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args.beta));
         gmO_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args.o));
+        if (td.writeGCumsum != 0) {
+            gmGCumsum_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args.gCumsum));
+        }
+        if (td.writeBetaEff != 0) {
+            gmBetaEff_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args.betaEff));
+        }
+        if (td.writeH != 0) {
+            gmH_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args.h));
+        }
         if (td.hasALog != 0) {
             gmALog_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args.aLog));
         }
@@ -196,6 +207,9 @@ public:
             WaitUbRelease(ubUArmed_, 3);
             WaitUbRelease(ubRightArmed_, 4);
             WaitUbRelease(ubStateBArmed_, 5);
+            // Drain deferred gate/h exports before final-state output or the
+            // next pass reuses this role's local event IDs.
+            DrainDeferredExports();
             if (!idle_ && td_.storeFinalState != 0) {
                 const int64_t offset = StateOffset();
                 if (td_.stateFp32 != 0) {
@@ -264,6 +278,7 @@ private:
             ubQHat_ = buf.GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kCUbQHat);
             ubKHat_ = buf.GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kCUbKHat);
             ubZeroBf_ = buf.GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kCUbZero);
+            ubHExport_ = buf.GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kCUbHExport);
             for (uint32_t gateSlot = 0; gateSlot < 3; ++gateSlot) {
                 ubG_[gateSlot] = buf.GetBuffer<BufferType::ASCEND_UB, float>(
                     kCUbGates + gateSlot * kCUbGateSlotBytes);
@@ -320,6 +335,44 @@ private:
     {
         SetFlag<HardEvent::MTE3_V>(eventId);
         armed = true;
+    }
+
+    __aicore__ inline void WaitGateExportRelease(uint32_t gateSlot)
+    {
+        if (gateExportReleaseArmed_[gateSlot]) {
+            WaitFlag<HardEvent::MTE3_MTE2>(kConsGateExportReleaseEventIds[gateSlot]);
+            gateExportReleaseArmed_[gateSlot] = false;
+        }
+    }
+
+    __aicore__ inline void ArmGateExportRelease(uint32_t gateSlot)
+    {
+        WaitGateExportRelease(gateSlot);
+        SetFlag<HardEvent::MTE3_MTE2>(kConsGateExportReleaseEventIds[gateSlot]);
+        gateExportReleaseArmed_[gateSlot] = true;
+    }
+
+    __aicore__ inline void WaitHExportRelease()
+    {
+        if (hExportReleaseArmed_) {
+            WaitFlag<HardEvent::MTE3_V>(7);
+            hExportReleaseArmed_ = false;
+        }
+    }
+
+    __aicore__ inline void ArmHExportRelease()
+    {
+        WaitHExportRelease();
+        SetFlag<HardEvent::MTE3_V>(7);
+        hExportReleaseArmed_ = true;
+    }
+
+    __aicore__ inline void DrainDeferredExports()
+    {
+        for (uint32_t gateSlot = 0; gateSlot < 3; ++gateSlot) {
+            WaitGateExportRelease(gateSlot);
+        }
+        WaitHExportRelease();
     }
 
     __aicore__ inline void InitState()
@@ -432,6 +485,31 @@ private:
         LocalTensor<bfloat16_t> statePanel = ubStateB_[half * kHalfDim * kHalfDim];
         CopyNzToL1(hPanel, statePanel, kHalfDim, kHalfDim, kDim,
                    sub_ * static_cast<uint32_t>(kHalfDim));
+        if (td_.writeH != 0) {
+            // Export the chunk-entry state before decay. Public h follows main:
+            // dense [B,NT,Hv,K/V,V/K], packed varlen [1,total_NT,Hv,...].
+            // Reuse the staging only after its previous MTE3 read retired.
+            WaitHExportRelease();
+            Bf16PanelsToNd64(ubHExport_, statePanel);
+            SetFlag<HardEvent::V_MTE3>(4);
+            WaitFlag<HardEvent::V_MTE3>(4);
+            const int64_t tile = TileIndex(loc_, chunk, td_.chunksPerBatch, td_.varlen != 0);
+            const int64_t batchIdx = td_.varlen != 0 ? 0 : loc_.batch;
+            const int64_t chunksPerBatch = td_.varlen != 0 ? td_.totalChunks : td_.chunksPerBatch;
+            const int64_t chunkIdx = td_.varlen != 0 ? tile : chunk;
+            const int64_t base =
+                ((batchIdx * chunksPerBatch + chunkIdx) * td_.valueHeads + loc_.hv) * kStateElems +
+                sub_ * (kStateElems / 2) + half * kHalfDim;
+            DataCopyExtParams params{};
+            params.blockCount = static_cast<uint16_t>(kHalfDim);
+            params.blockLen = static_cast<uint32_t>(kHalfDim * sizeof(bfloat16_t));
+            params.srcStride = 0;
+            params.dstStride = static_cast<uint32_t>((kDim - kHalfDim) * sizeof(bfloat16_t));
+            params.rsv = 0;
+            DataCopyPad(gmH_[base], ubHExport_, params);
+            // Arm only; the next conversion or the pass tail consumes it.
+            ArmHExportRelease();
+        }
         if (half != 0) {
             // MTE3 is ordered, so the second-half release covers both H panels.
             SetUbRelease(ubStateBArmed_, 5);
@@ -687,6 +765,9 @@ private:
     {
         const ChunkWindow window = WindowOf(loc_, chunk);
         const uint32_t gateSlot = static_cast<uint32_t>(chunk % 3);
+        // Wait only when this gate slot is reused; covers both the tail's
+        // Vector clear and the following MTE2 gate/beta reload.
+        WaitGateExportRelease(gateSlot);
         if (window.rows < kChunk) {
             Duplicate(ubG_[gateSlot], 0.0f, kChunk);
             Duplicate(ubBeta_[gateSlot], 0.0f, kChunk);
@@ -753,6 +834,32 @@ private:
             CumsumEnergyVF<true>(ubG_[gateSlot], ubEnergy_[gateSlot], ubEnergyRecip_[gateSlot], ubShift_);
         } else {
             CumsumEnergyVF<false>(ubG_[gateSlot], ubEnergy_[gateSlot], ubEnergyRecip_[gateSlot], ubShift_);
+        }
+        if (sub_ == 0 && (td_.writeGCumsum != 0 || td_.writeBetaEff != 0)) {
+            // Both AIVs compute identical gates; one writer publishes the
+            // internal BHT rows. Public exp2 output remains in natural units.
+            const ChunkWindow window = WindowOf(loc_, chunk);
+            const uint32_t rows = static_cast<uint32_t>(window.rows);
+            const int64_t offset = OffsetBht(loc_.batch, loc_.hv, window.tokenStart,
+                                             td_.valueHeads, td_.tokens);
+            if (td_.writeGCumsum != 0 && td_.useExp2 != 0) {
+                CumsumToNaturalVF(ubScratch_, ubG_[gateSlot]);
+            }
+            SetFlag<HardEvent::V_MTE3>(3);
+            WaitFlag<HardEvent::V_MTE3>(3);
+            if (td_.writeGCumsum != 0) {
+                LocalTensor<float> cumsum = ubG_[gateSlot];
+                if (td_.useExp2 != 0) {
+                    cumsum = ubScratch_;
+                }
+                CopyUbToGm(gmGCumsum_, offset, cumsum, rows);
+            }
+            if (td_.writeBetaEff != 0) {
+                CopyUbToGm(gmBetaEff_, offset, ubBeta_[gateSlot], rows);
+            }
+            // Arm this modulo-3 slot; IssueGateInputs consumes the release only
+            // when it reloads the same gate/beta buffers.
+            ArmGateExportRelease(gateSlot);
         }
 
         SetFlag<HardEvent::V_S>(1);
@@ -1044,17 +1151,21 @@ private:
     bool ubUArmed_{false};
     bool ubRightArmed_{false};
     bool ubStateBArmed_{false};
+    bool gateExportReleaseArmed_[3]{false, false, false};
+    bool hExportReleaseArmed_{false};
     float chunkDecay_[2]{};
 
     GlobalTensor<bfloat16_t> gmV_, gmT_, gmO_, gmAPrime_, gmNormQ_, gmNormK_;
-    GlobalTensor<bfloat16_t> gmInitB_, gmFinalB_;
+    GlobalTensor<bfloat16_t> gmInitB_, gmFinalB_, gmH_;
     GlobalTensor<float> gmG_, gmBeta_, gmInitF_, gmFinalF_, gmALog_, gmDtBias_;
+    GlobalTensor<float> gmGCumsum_, gmBetaEff_;
 
     LocalTensor<float> ubStateF_, ubD_, ubP_, ubScratch_;
     LocalTensor<float> ubDecay_[2];
     LocalTensor<bfloat16_t> ubStateB_, ubU_, ubVNew_, ubRight_, ubW_, ubQ_, ubK_;
     LocalTensor<bfloat16_t> ubV_[2];
     LocalTensor<bfloat16_t> ubQHat_, ubKHat_, ubZeroBf_, ubO_, ubInitB_, ubOSB_;
+    LocalTensor<bfloat16_t> ubHExport_;
     LocalTensor<float> ubG_[3], ubEnergy_[3], ubBeta_[3], ubEnergyRecip_[3];
     LocalTensor<uint32_t> ubShift_;
     LocalTensor<bfloat16_t> l1W_[2], l1U_[2], l1QExp_[2], l1K_[2], l1H_[2];

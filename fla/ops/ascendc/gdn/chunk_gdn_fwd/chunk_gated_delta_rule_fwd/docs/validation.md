@@ -29,6 +29,7 @@ The launch contains `2 * min(chainCount, AIC/2)` groups. When chains outnumber t
 | BF16 NZ exchange layout | Both 32-row half bands, QExp/Kbg scaling reconstruction, Q/K workspace offsets | Passed |
 | Even/odd normalized prefetch | Every chain length from 1 through 64 | Both chunks issued at the even step with distinct MTE2 events; per-slot K release and tail waits fully paired |
 | Lightweight test scripts | Python 3.12 `py_compile` | Passed |
+| upstream/main chunk32 contract | Static comparison of OpDef input/output/attribute order and the public ACLNN header | Passed; main prefix retained, sparse-private entries appended, chunk32 kernel unchanged |
 | CPU-only lightweight cases | `dense-tail`, `varlen`, `varlen-empty` | CPU golden generation and logging completed; no device DUT was run |
 | Comparison helper | `compare_contract.py` | Passed |
 | Source whitespace | `git diff --check` | Passed |
@@ -43,7 +44,7 @@ The development host is macOS without `ccec`, `ascendc++`, an Ascend toolkit or 
 
 1. Build with `bash build.sh --pkg --soc=ascend950 --vendor_name=fla_npu --ops=chunk_gated_delta_rule_fwd` and fix any CANN-version diagnostics.
 2. Run lightweight `o/final_state` comparisons for dense T=64/65/128/129/640 and varlen with empty sequences. Include an odd `maxChunks`, a single-chunk chain, chains of different lengths in one launch, and chain counts both below and above AIC/2.
-3. Cover norm on/off, exp/exp2, beta sigmoid, strongly negative gates, stateVFirst and FP32/BF16 initial states.
+3. Cover raw/normalized QK, exp/exp2, beta sigmoid, strongly negative gates, stateVFirst and FP32/BF16 initial states. Exercise `--disable-recompute`, `--return-intermediate-states` and their combinations on dense and varlen inputs, comparing every requested output including final_state of empty sequences.
 4. Run synchronization stress and MSS, focusing on owner-specific mode-4 flag routing, single KKT/QK UB backpressure, complete T readiness, APrime completion, preprocess/inverse UB aliases, three-slot gate/L1 lifetimes, odd-pair generation counts and flag drainage between successive passes.
 5. Verify that key-64 tiling launches exactly `2*min(chainCount,AIC/2)` groups and that multi-pass schedules cover every dense or varlen chain exactly once.
 6. Measure Producer and Consumer separately with warmup 5 and 20 samples. Record min/median/mean/max and compare against the previous implementation without treating host-side checks as performance evidence.
