@@ -60,9 +60,11 @@ public:
         }
     }
 
-    __aicore__ inline void BeginChain(const PhaseArgs &args, uint32_t chain)
+    __aicore__ inline void BeginChain(const PhaseArgs &args, uint32_t chain, bool idle = false)
     {
-        loc_ = ResolveChain(td_, args.cuSeqlens, chain);
+        // A trailing pass can leave this pair without a chain. Keep a zero-chunk
+        // location so the role still publishes and joins every global generation.
+        loc_ = idle ? ChainLoc{} : ResolveChain(td_, args.cuSeqlens, chain);
     }
 
     __aicore__ inline int64_t ChunkCount() const

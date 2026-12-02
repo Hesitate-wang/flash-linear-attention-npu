@@ -104,12 +104,13 @@ inline bool PlaceSparseWorkspaceRegion(uint64_t size, uint64_t alignment,
     return CheckedAddU64(*offset, size, cursor);
 }
 
-// Producer/consumer plan for the low-parallelism path. One chain = one (b,hv)
-// pair; its chunks are produced by group c and consumed one iteration later by
-// group chainCount + c. Both counts are upper bounds; the device trims them.
+// Producer/consumer plan for the fused path. One chain = one (b,hv) pair.
+// The launch uses adjacent producer/consumer pairs. If chains outnumber the
+// available pairs, the device processes successive chain sets on those pairs.
 struct ChunkGatedDeltaRuleFwdPipelinePlan {
     uint32_t chainCount;
     uint32_t maxChunks;
+    uint32_t launchGroups;
     uint32_t producerGroups;
     uint32_t consumerGroups;
     uint64_t workspaceOffset;
@@ -135,10 +136,14 @@ inline bool BuildChunkGatedDeltaRuleFwdPipelinePlan(
     const uint64_t chainsPerSequence = isVarlen ? sequenceCount : batch;
     uint64_t chains = 0;
     if (chainsPerSequence == 0 || !CheckedMulU64(chainsPerSequence, valueHeads, &chains) ||
-        chains > std::numeric_limits<uint32_t>::max() ||
-        !IsChunkGatedDeltaRuleFwdSparseLowParallelism(chainsPerSequence, valueHeads, aicCores)) {
+        chains > std::numeric_limits<uint32_t>::max()) {
         return false;
     }
+    const uint64_t pairs = aicCores / 2;
+    if (pairs == 0) {
+        return false;
+    }
+    const uint64_t launchChains = chains < pairs ? chains : pairs;
     uint64_t maxChunks = chunkCount;
     if (!isVarlen) {
         if (tokens == 0) {
@@ -162,6 +167,7 @@ inline bool BuildChunkGatedDeltaRuleFwdPipelinePlan(
     }
     plan->chainCount = static_cast<uint32_t>(chains);
     plan->maxChunks = static_cast<uint32_t>(maxChunks);
+    plan->launchGroups = static_cast<uint32_t>(2 * launchChains);
     plan->producerGroups = static_cast<uint32_t>(chains);
     plan->consumerGroups = static_cast<uint32_t>(chains);
     plan->workspaceBytes = scratch;

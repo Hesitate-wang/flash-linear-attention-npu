@@ -90,12 +90,15 @@ public:
         }
     }
 
-    __aicore__ inline void BeginChain(const PhaseArgs &args, uint32_t chain)
+    __aicore__ inline void BeginChain(const PhaseArgs &args, uint32_t chain, bool idle = false)
     {
-        loc_ = ResolveChain(td_, args.cuSeqlens, chain);
+        // Only a trailing-pass idle pair uses a synthetic empty location. A real
+        // empty varlen sequence still resolves its own location and final state.
+        loc_ = idle ? ChainLoc{} : ResolveChain(td_, args.cuSeqlens, chain);
+        idle_ = idle;
         // Non-empty chains stage initial-state load/conversion inside the
-        // prologue so it overlaps Q/K/V. Empty chains have no such pipeline,
-        // but EndChain still needs a valid initial/final state.
+        // prologue. A real empty chain still initializes its state for the
+        // final-state copy; a trailing-pass idle pair touches no sequence data.
         if ASCEND_IS_AIV {
             // Prime both K UB slots before the chunk loop. The first loads
             // consume these flags; later loads consume the prior L1 uploads.
@@ -113,7 +116,7 @@ public:
                 SetMode0Flag<PIPE_MTE2>(IterationNormalizedKFlag(1));
                 SetMode0Flag<PIPE_MTE2>(IterationNormalizedQFlag(1));
             }
-            if (loc_.chunks == 0) {
+            if (loc_.chunks == 0 && !idle_) {
                 InitState();
             }
         }
@@ -193,7 +196,7 @@ public:
             WaitUbRelease(ubUArmed_, 3);
             WaitUbRelease(ubRightArmed_, 4);
             WaitUbRelease(ubStateBArmed_, 5);
-            if (td_.storeFinalState != 0) {
+            if (!idle_ && td_.storeFinalState != 0) {
                 const int64_t offset = StateOffset();
                 if (td_.stateFp32 != 0) {
                     DataCopy(gmFinalF_[offset], ubStateF_, kStateElems / 2);
@@ -1034,6 +1037,7 @@ private:
     ChainLoc loc_{};
     uint32_t sub_{0};
     bool hasInitial_{false};
+    bool idle_{false};
     bool gateRatioSafe_{false};
     bool ubOSBArmed_{false};
     bool ubWArmed_{false};

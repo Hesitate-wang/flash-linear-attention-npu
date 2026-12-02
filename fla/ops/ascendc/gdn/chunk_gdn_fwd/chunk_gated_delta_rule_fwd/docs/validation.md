@@ -10,6 +10,8 @@ A persistent 64x64 identity matrix is built once during Producer initialization 
 
 The internal A/T buffer remains allocated at full `[B,Hv,T,64]` size, including when `aOutOptional` is null. Only valid T rows are written for tails; APrime uses a complete 64x64 NZ workspace tile. Normalized Q/K use independent BF16 NZ records sized as `totalChunks * Hk * 64 * 128` elements per tensor.
 
+The launch contains `2 * min(chainCount, AIC/2)` groups. When chains outnumber the available pairs, pair `s` processes chains `s, s+pairs, ...`. Every pass publishes and drains the same global generations; trailing idle pairs participate without touching sequence data. Real empty varlen sequences retain their chain so final_state still receives the initialized state.
+
 ## Checks completed on the development host
 
 | Check | Method | Result |
@@ -17,7 +19,7 @@ The internal A/T buffer remains allocated at full `[B,Hv,T,64]` size, including 
 | Producer UB/L1 offsets and capacity | C++17 `-Wall -Wextra -Werror` static assertions | Passed; 216 KiB UB, 96 KiB L1, 248 KiB UB budget |
 | Host/device tiling POD alignment | Same C++ static contract | Passed |
 | Undeclared-identifier static audit | All Producer member references, 75 Producer/L1/UB constants, new local call targets and deleted-symbol references | No missing declaration or deleted-symbol use found; not a substitute for device compilation |
-| Pipeline host plan | C++ dense/varlen plans, odd tails, excessive chains and empty input | Passed; eligible plans formed two groups per chain and ineligible plans returned false |
+| Pipeline host plan | C++ dense/varlen plans, odd tails, excessive chains and empty input | Passed; launch groups are capped at available pairs and every chain is assigned exactly once |
 | Complete grouped 64x64 forward substitution | 100 random strict-lower matrices versus `numpy.linalg.inv(I-L)` | Passed; maximum absolute error `1.388e-16` in FP64 reference evaluation |
 | Gate-ratio inverse and QKMask formulas | 20 random cases each for exp/exp2; inverse and inclusive causal mask references | Passed |
 | Parity buffer slot schedule | Both owners, chunk counts 1 through 64 | Current/preprocess ratio slots and current/preprocess/load gate slots passed |
@@ -40,10 +42,10 @@ The development host is macOS without `ccec`, `ascendc++`, an Ascend toolkit or 
 ## Required Ascend 950 validation
 
 1. Build with `bash build.sh --pkg --soc=ascend950 --vendor_name=fla_npu --ops=chunk_gated_delta_rule_fwd` and fix any CANN-version diagnostics.
-2. Run lightweight `o/final_state` comparisons for dense T=64/65/128/129/640 and varlen with empty sequences. Include an odd `maxChunks`, a single-chunk chain and chains of different lengths in one launch.
+2. Run lightweight `o/final_state` comparisons for dense T=64/65/128/129/640 and varlen with empty sequences. Include an odd `maxChunks`, a single-chunk chain, chains of different lengths in one launch, and chain counts both below and above AIC/2.
 3. Cover norm on/off, exp/exp2, beta sigmoid, strongly negative gates, stateVFirst and FP32/BF16 initial states.
-4. Run synchronization stress and MSS, focusing on owner-specific mode-4 flag routing, single KKT/QK UB backpressure, complete T readiness, APrime completion, preprocess/inverse UB aliases, three-slot gate/L1 lifetimes and odd-pair generation counts.
-5. Verify that key-64 tiling launches exactly `2*chainCount` groups and rejects shapes that cannot form the pipeline; no serial fallback should remain.
+4. Run synchronization stress and MSS, focusing on owner-specific mode-4 flag routing, single KKT/QK UB backpressure, complete T readiness, APrime completion, preprocess/inverse UB aliases, three-slot gate/L1 lifetimes, odd-pair generation counts and flag drainage between successive passes.
+5. Verify that key-64 tiling launches exactly `2*min(chainCount,AIC/2)` groups and that multi-pass schedules cover every dense or varlen chain exactly once.
 6. Measure Producer and Consumer separately with warmup 5 and 20 samples. Record min/median/mean/max and compare against the previous implementation without treating host-side checks as performance evidence.
 
 ## 2026-11-23 bare-run O precision localization

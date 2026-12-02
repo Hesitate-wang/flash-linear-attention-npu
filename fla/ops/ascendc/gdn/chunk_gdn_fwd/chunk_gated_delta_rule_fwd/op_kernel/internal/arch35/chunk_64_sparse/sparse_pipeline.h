@@ -13,20 +13,20 @@
 namespace GdnChunk64Sparse {
 
 __aicore__ inline void RunProducer(const PhaseArgs &args, const FusedTilingData &td,
-                                   uint32_t chain)
+                                   uint32_t chain, bool idle)
 {
     ProducerRole role;
     role.Init(args, td);
-    role.BeginChain(args, chain);
+    role.BeginChain(args, chain, idle);
     role.Run();
 }
 
 __aicore__ inline void RunConsumer(const PhaseArgs &args, const FusedTilingData &td,
-                                   uint32_t chain)
+                                   uint32_t chain, bool idle)
 {
     ConsumerRole role;
     role.Init(args, td);
-    role.BeginChain(args, chain);
+    role.BeginChain(args, chain, idle);
     role.RunPrologue();
     const int64_t chunks = role.ChunkCount();
     if ASCEND_IS_AIV {
@@ -55,23 +55,21 @@ __aicore__ inline void RunConsumer(const PhaseArgs &args, const FusedTilingData 
             if (iteration < chunks) {
                 role.RunAfterWu(iteration);
             } else if ((iteration & 1) == 0) {
-                // Shorter and empty chains still join every global mode-0
-                // generation; active chains join in RunCubePrepare behind
-                // the T loads. No MTE2 load follows an idle iteration, so
-                // the wait and its credit set both ride MTE3.
-                JoinAPrimeAicCredit<PIPE_MTE3>(iteration >> 1, globalPairs);
+                // Short and empty chains still join every global generation.
+                // Use the AIC Fixpipe queue for this idle-path hand-off.
+                JoinAPrimeAicCredit<PIPE_FIX>(iteration >> 1, globalPairs);
             }
         }
-        // Drain the local MTE1->MTE2 guards of the final l1T_/l1APrime_
-        // reads. An even chunk count leaves both parity flags pending, an odd
-        // one only the even slot's.
+        // Drain the local MTE1->MTE2 guards of the final l1T_/l1APrime_ reads.
+        // An odd chain leaves the final odd chunk's APrime release pending; it
+        // must not leak into the next chain processed by this physical pair.
         if (chunks >= 2) {
             WaitFlag<HardEvent::MTE1_MTE2>(0);
             WaitFlag<HardEvent::MTE1_MTE2>(kConsAPrimeReleaseEventIds[0]);
             if ((chunks & 1) == 0) {
                 WaitFlag<HardEvent::MTE1_MTE2>(1);
-                WaitFlag<HardEvent::MTE1_MTE2>(kConsAPrimeReleaseEventIds[1]);
             }
+            WaitFlag<HardEvent::MTE1_MTE2>(kConsAPrimeReleaseEventIds[1]);
         } else if (chunks == 1) {
             WaitFlag<HardEvent::MTE1_MTE2>(0);
             WaitFlag<HardEvent::MTE1_MTE2>(kConsAPrimeReleaseEventIds[0]);
@@ -82,32 +80,38 @@ __aicore__ inline void RunConsumer(const PhaseArgs &args, const FusedTilingData 
 
 __aicore__ inline void RunSparsePipeline(const PhaseArgs &args, const FusedTilingData &td)
 {
-    if ASCEND_IS_AIC {
-        SetHF32Mode(false);
-        SetFlag<HardEvent::M_MTE1>(0);
-        for (int32_t region = 0; region < kL0CReleaseEventCount; ++region) {
-            SetFlag<HardEvent::FIX_M>(kL0CReleaseEventIds[region]);
-        }
-    }
     const uint32_t group = GroupIndex();
-    // Pair producer and consumer of one chain on adjacent cores (2g, 2g+1)
-    // instead of splitting all producers before all consumers: the pair's
-    // GM exchange (T, APrime, normalized Q/K) then stays within the same
-    // L2 die/bank neighborhood instead of crossing the device.
-    const uint32_t chain = group >> 1;
-    if ((group & 1U) == 0U) {
-        RunProducer(args, td, chain);
-    } else {
-        RunConsumer(args, td, chain);
-    }
-    if ASCEND_IS_AIV {
-        SetFlag<HardEvent::MTE3_V>(0);
-        WaitFlag<HardEvent::MTE3_V>(0);
-    }
-    if ASCEND_IS_AIC {
-        WaitFlag<HardEvent::M_MTE1>(0);
-        for (int32_t region = 0; region < kL0CReleaseEventCount; ++region) {
-            WaitFlag<HardEvent::FIX_M>(kL0CReleaseEventIds[region]);
+    // Pair producer and consumer of one chain on adjacent cores (2g, 2g+1).
+    // Pair s handles chains s, s+pairs, s+2*pairs, ... until all chains are done.
+    const uint32_t slot = group >> 1;
+    const uint32_t pairs = td.launchGroups > 1U ? (td.launchGroups >> 1) : 1U;
+    for (uint32_t base = 0; base < td.chainCount; base += pairs) {
+        const uint32_t chain = base + slot;
+        // A trailing pass can leave a pair without a chain. It still joins all
+        // mode-0 generations because those flags aggregate every launched role.
+        const bool idle = chain >= td.chainCount;
+        if ASCEND_IS_AIC {
+            SetHF32Mode(false);
+            SetFlag<HardEvent::M_MTE1>(0);
+            for (int32_t region = 0; region < kL0CReleaseEventCount; ++region) {
+                SetFlag<HardEvent::FIX_M>(kL0CReleaseEventIds[region]);
+            }
+        }
+        if ((group & 1U) == 0U) {
+            RunProducer(args, td, chain, idle);
+        } else {
+            RunConsumer(args, td, chain, idle);
+        }
+        // Balance every local pipeline generation before reusing this pair.
+        if ASCEND_IS_AIV {
+            SetFlag<HardEvent::MTE3_V>(0);
+            WaitFlag<HardEvent::MTE3_V>(0);
+        }
+        if ASCEND_IS_AIC {
+            WaitFlag<HardEvent::M_MTE1>(0);
+            for (int32_t region = 0; region < kL0CReleaseEventCount; ++region) {
+                WaitFlag<HardEvent::FIX_M>(kL0CReleaseEventIds[region]);
+            }
         }
     }
 }

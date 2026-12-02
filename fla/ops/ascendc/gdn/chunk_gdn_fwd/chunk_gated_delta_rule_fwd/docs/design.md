@@ -2,7 +2,7 @@
 
 ## 1. Scope
 
-This implementation targets Ascend 950 / arch35, BF16 Q/K/V, FP32 gate/beta, `K=V=128`, and low parallelism `B*Hv <= AIC/2`. The public ACLNN ABI and ten-element Python result are unchanged. Every chain has one Producer group and one Consumer group; there is no serial scheduling mode.
+This implementation targets Ascend 950 / arch35, BF16 Q/K/V, FP32 gate/beta and `K=V=128`. The public ACLNN ABI and ten-element Python result are unchanged. Every chain has one Producer group and one Consumer group. The launch uses `2*min(chainCount,AIC/2)` groups; larger chain sets are processed in successive passes over the same adjacent pairs, with trailing idle pairs joining the global flag generations.
 
 The Producer computes KKT, complete 64x64 Vector inverses, QKT and masked attention APrime. It does not compute Kbg/Vb or W/U. Consumer recomputes W/U and fuses `U-W@S` directly in L0C. Internal T, normalized Q/K and APrime workspace records, final O and requested final_state reach GM.
 
