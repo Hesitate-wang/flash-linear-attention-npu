@@ -22,6 +22,8 @@ constexpr int32_t kProdOutputMte3EventBase = 2;
 // One MTE3->MTE2 release per raw-input parity slot. The Q export is last in
 // each pair's K/Q sequence, so its release covers both public ND exports.
 constexpr int32_t kProdExportReleaseEventIds[2] = {0, 1};
+// Gate exports use independent modulo-3 releases on MTE3->MTE2.
+constexpr int32_t kProdGateExportReleaseEventIds[3] = {2, 3, 4};
 
 // Each pair lane owns a private L1 K/Q slot: the odd AIV's upload must never
 // overwrite the even chunk still feeding KKT/QK. A slot is reused three pairs
@@ -61,6 +63,12 @@ public:
             gmKHat_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(args.kHat));
             gmQRstd_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args.qRstd));
             gmKRstd_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args.kRstd));
+        }
+        if (td.writeGCumsum != 0) {
+            gmGCumsum_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args.gCumsum));
+        }
+        if (td.writeBetaEff != 0) {
+            gmBetaEff_.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args.betaEff));
         }
         InitBuffers();
         if ASCEND_IS_AIV {
@@ -303,9 +311,38 @@ private:
         PrepareK(chunk);
         PrepareGateBeta(chunk);
         PrepareQInputs(chunk);
+        // Producer AIV0/AIV1 own different chunks, so each exports its own
+        // gate rows after the normalized-Q/K publication.
+        if (td_.writeGCumsum != 0 || td_.writeBetaEff != 0) {
+            ExportGateOutputs(chunk, static_cast<uint32_t>((chunk >> 1) % 3));
+        }
         // Publish this slot's K/Q L1 reads without draining them here. The
         // matching inverse waits this event before reusing the UB as L/X.
         SetFlag<HardEvent::MTE3_V>(kProdInputMte3EventBase + slot);
+    }
+
+    __attribute__((noinline)) __aicore__ void ExportGateOutputs(int64_t chunk, uint32_t gateSlot)
+    {
+        const ChunkWindow window = WindowOf(loc_, chunk);
+        const uint32_t rows = static_cast<uint32_t>(window.rows);
+        const int64_t offset = OffsetBht(loc_.batch, loc_.hv, window.tokenStart,
+                                         td_.valueHeads, td_.tokens);
+        if (td_.writeGCumsum != 0 && td_.useExp2 != 0) {
+            CumsumToNaturalVF(ubScratch_, ubG_[gateSlot]);
+        }
+        SetFlag<HardEvent::V_MTE3>(3);
+        WaitFlag<HardEvent::V_MTE3>(3);
+        if (td_.writeGCumsum != 0) {
+            LocalTensor<float> cumsum = ubG_[gateSlot];
+            if (td_.useExp2 != 0) {
+                cumsum = ubScratch_;
+            }
+            CopyUbToGm(gmGCumsum_, offset, cumsum, rows);
+        }
+        if (td_.writeBetaEff != 0) {
+            CopyUbToGm(gmBetaEff_, offset, ubBeta_[gateSlot], rows);
+        }
+        ArmGateExportRelease(gateSlot);
     }
 
     __aicore__ inline void WaitExportRelease(uint32_t slot)
@@ -325,10 +362,28 @@ private:
         exportReleaseArmed_[slot] = true;
     }
 
+    __aicore__ inline void WaitGateExportRelease(uint32_t gateSlot)
+    {
+        if (gateExportReleaseArmed_[gateSlot]) {
+            WaitFlag<HardEvent::MTE3_MTE2>(kProdGateExportReleaseEventIds[gateSlot]);
+            gateExportReleaseArmed_[gateSlot] = false;
+        }
+    }
+
+    __aicore__ inline void ArmGateExportRelease(uint32_t gateSlot)
+    {
+        WaitGateExportRelease(gateSlot);
+        SetFlag<HardEvent::MTE3_MTE2>(kProdGateExportReleaseEventIds[gateSlot]);
+        gateExportReleaseArmed_[gateSlot] = true;
+    }
+
     __aicore__ inline void DrainExportReleases()
     {
         for (uint32_t slot = 0; slot < 2; ++slot) {
             WaitExportRelease(slot);
+        }
+        for (uint32_t gateSlot = 0; gateSlot < 3; ++gateSlot) {
+            WaitGateExportRelease(gateSlot);
         }
     }
 
@@ -364,6 +419,7 @@ private:
         // Wait only when this parity slot is actually reused. The wait precedes
         // both the tail's Vector clear and the full chunk's MTE2 reload.
         WaitExportRelease(slot);
+        WaitGateExportRelease(gateSlot);
         const uint32_t rows = static_cast<uint32_t>(window.rows);
         if (rows < kChunk) {
             Duplicate(ubK_[slot], static_cast<bfloat16_t>(0), kChunkElems);
@@ -424,7 +480,6 @@ private:
         const uint32_t gateSlot = static_cast<uint32_t>(pair % 3);
         const uint32_t l1Slot = ProducerL1Slot(chunk);
         const int32_t eventBase = static_cast<int32_t>(slot * 3);
-        const ChunkWindow window = WindowOf(loc_, chunk);
         WaitFlag<HardEvent::MTE2_V>(eventBase + 2);
         if (td_.useQkL2norm != 0) {
             NormalizeRowsNzVF(ubQ_[slot], ubQHat_[slot], ubKRstd_[gateSlot]);
@@ -444,16 +499,7 @@ private:
         // delay it behind the optional public ND export.
         PublishNormalizedQPair(pair);
         if (td_.writeQHat != 0) {
-            const uint32_t rows = static_cast<uint32_t>(window.rows);
-            CopyUbToGm(gmQHat_, OffsetBhtd(loc_.batch, loc_.kh, window.tokenStart,
-                                           td_.keyHeads, td_.tokens),
-                       ubQ_[slot], rows * static_cast<uint32_t>(kDim));
-            CopyUbToGm(gmQRstd_, OffsetBht(loc_.batch, loc_.kh, window.tokenStart,
-                                           td_.keyHeads, td_.tokens),
-                       ubKRstd_[gateSlot], rows);
-            // Arm a parity-slot release; the wait is deferred until LoadInputs
-            // actually reuses this raw-Q slot.
-            ArmExportRelease(slot);
+            ExportQHat(chunk, slot, gateSlot);
         }
     }
 
@@ -464,7 +510,6 @@ private:
         const uint32_t gateSlot = static_cast<uint32_t>(pair % 3);
         const uint32_t l1Slot = ProducerL1Slot(chunk);
         const int32_t eventBase = static_cast<int32_t>(slot * 3);
-        const ChunkWindow window = WindowOf(loc_, chunk);
         WaitFlag<HardEvent::MTE2_V>(eventBase);
         if (td_.useQkL2norm != 0) {
             NormalizeRowsNzVF(ubK_[slot], ubKHat_[slot], ubKRstd_[gateSlot]);
@@ -481,18 +526,41 @@ private:
         DataCopy(gmNormK_[NormalizedQKChunkOffset(chunk)], ubKHat_[slot], kChunkElems);
         PublishNormalizedKPair(pair);
         if (td_.writeQHat != 0) {
-            const uint32_t rows = static_cast<uint32_t>(window.rows);
-            CopyUbToGm(gmKHat_, OffsetBhtd(loc_.batch, loc_.kh, window.tokenStart,
-                                           td_.keyHeads, td_.tokens),
-                       ubK_[slot], rows * static_cast<uint32_t>(kDim));
-            CopyUbToGm(gmKRstd_, OffsetBht(loc_.batch, loc_.kh, window.tokenStart,
-                                           td_.keyHeads, td_.tokens),
-                       ubKRstd_[gateSlot], rows);
-            // Q reuses the rstd scratch on Vector. The Q-side parity release
-            // covers both K/Q MTE3 exports for the next raw-input reload.
-            SetFlag<HardEvent::MTE3_V>(6);
-            WaitFlag<HardEvent::MTE3_V>(6);
+            ExportKHat(chunk, slot, gateSlot);
         }
+    }
+
+    __attribute__((noinline)) __aicore__ void ExportQHat(
+        int64_t chunk, uint32_t slot, uint32_t gateSlot)
+    {
+        const ChunkWindow window = WindowOf(loc_, chunk);
+        const uint32_t rows = static_cast<uint32_t>(window.rows);
+        Bf16PanelsToNd(ubQ_[slot], ubQHat_[slot]);
+        CopyUbToGm(gmQHat_, OffsetBhtd(loc_.batch, loc_.kh, window.tokenStart,
+                                       td_.keyHeads, td_.tokens),
+                   ubQ_[slot], rows * static_cast<uint32_t>(kDim));
+        CopyUbToGm(gmQRstd_, OffsetBht(loc_.batch, loc_.kh, window.tokenStart,
+                                       td_.keyHeads, td_.tokens),
+                   ubKRstd_[gateSlot], rows);
+        // Arm only; LoadInputs waits when it reuses this raw-Q parity slot.
+        ArmExportRelease(slot);
+    }
+
+    __attribute__((noinline)) __aicore__ void ExportKHat(
+        int64_t chunk, uint32_t slot, uint32_t gateSlot)
+    {
+        const ChunkWindow window = WindowOf(loc_, chunk);
+        const uint32_t rows = static_cast<uint32_t>(window.rows);
+        Bf16PanelsToNd(ubK_[slot], ubKHat_[slot]);
+        CopyUbToGm(gmKHat_, OffsetBhtd(loc_.batch, loc_.kh, window.tokenStart,
+                                       td_.keyHeads, td_.tokens),
+                   ubK_[slot], rows * static_cast<uint32_t>(kDim));
+        CopyUbToGm(gmKRstd_, OffsetBht(loc_.batch, loc_.kh, window.tokenStart,
+                                       td_.keyHeads, td_.tokens),
+                   ubKRstd_[gateSlot], rows);
+        // Q must not overwrite the rstd scratch before K's MTE3 read retires.
+        SetFlag<HardEvent::MTE3_V>(6);
+        WaitFlag<HardEvent::MTE3_V>(6);
     }
 
     __aicore__ inline void WriteT(int64_t chunk, uint32_t rows, LocalTensor<bfloat16_t> src)
@@ -595,11 +663,13 @@ private:
     ChainLoc loc_{};
     uint32_t sub_{0};
     bool exportReleaseArmed_[2]{false, false};
+    bool gateExportReleaseArmed_[3]{false, false, false};
 
     GlobalTensor<bfloat16_t> gmK_, gmQ_, gmT_, gmAPrime_, gmNormQ_, gmNormK_;
     GlobalTensor<bfloat16_t> gmQHat_, gmKHat_;
     GlobalTensor<float> gmG_, gmBeta_;
     GlobalTensor<float> gmALog_, gmDtBias_, gmQRstd_, gmKRstd_;
+    GlobalTensor<float> gmGCumsum_, gmBetaEff_;
 
     LocalTensor<bfloat16_t> ubK_[2], ubKHat_[2];
     LocalTensor<bfloat16_t> ubQ_[2], ubQHat_[2];
