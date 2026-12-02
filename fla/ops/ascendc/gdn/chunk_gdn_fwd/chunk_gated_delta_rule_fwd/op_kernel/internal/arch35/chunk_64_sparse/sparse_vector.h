@@ -8,13 +8,14 @@
 #define GDN_CHUNK64_SPARSE_VECTOR_H
 
 #include "sparse_common.h"
-#include "../chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32_vf.h"
 
 namespace GdnChunk64Sparse {
 using namespace AscendC::MicroAPI;
 
 constexpr CastTrait kSparseCastB16F32 = {
     RegLayout::ZERO, SatMode::UNKNOWN, MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
+constexpr CastTrait kSparseCastB16F32Hi = {
+    RegLayout::ONE, SatMode::UNKNOWN, MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
 constexpr CastTrait kSparseCastF32B16 = {
     RegLayout::ZERO, SatMode::NO_SAT, MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
 constexpr CastTrait kSparseCastF32B16Hi = {
@@ -26,6 +27,16 @@ __aicore__ inline void LoadBf16(RegTensor<float> &dst, __ubuf__ bfloat16_t *src,
     RegTensor<bfloat16_t> raw;
     LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(raw, src);
     Cast<float, bfloat16_t, kSparseCastB16F32>(dst, raw, mask);
+}
+
+__aicore__ inline void LoadEvenOddBf16(__ubuf__ bfloat16_t *src,
+                                        RegTensor<float> &even,
+                                        RegTensor<float> &odd, MaskReg &m16)
+{
+    RegTensor<bfloat16_t> raw;
+    LoadAlign(raw, src);
+    Cast<float, bfloat16_t, kSparseCastB16F32>(even, raw, m16);
+    Cast<float, bfloat16_t, kSparseCastB16F32Hi>(odd, raw, m16);
 }
 
 __aicore__ inline void StoreBf16(__ubuf__ bfloat16_t *dst, RegTensor<float> &src,
@@ -268,8 +279,8 @@ __aicore__ inline void StoreNzEvenOdd64(__ubuf__ bfloat16_t *nz, uint32_t row,
                                         MaskReg &m16, MaskReg &m128)
 {
     RegTensor<bfloat16_t> lo, hi;
-    Cast<bfloat16_t, float, GdnFwd32::kCastB322B16>(lo, even, m16);
-    Cast<bfloat16_t, float, GdnFwd32::kCastB322B16Hi>(hi, odd, m16);
+    Cast<bfloat16_t, float, kSparseCastF32B16>(lo, even, m16);
+    Cast<bfloat16_t, float, kSparseCastF32B16Hi>(hi, odd, m16);
     Or((RegTensor<uint16_t> &)lo, (RegTensor<uint16_t> &)lo, (RegTensor<uint16_t> &)hi, m16);
     StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(nz + row * 16, lo, kChunk, m128);
 }
@@ -281,8 +292,8 @@ __aicore__ inline void StoreNzEvenOdd32(__ubuf__ bfloat16_t *nz, uint32_t row,
                                         MaskReg &m16, MaskReg &m128)
 {
     RegTensor<bfloat16_t> lo, hi;
-    Cast<bfloat16_t, float, GdnFwd32::kCastB322B16>(lo, even, m16);
-    Cast<bfloat16_t, float, GdnFwd32::kCastB322B16Hi>(hi, odd, m16);
+    Cast<bfloat16_t, float, kSparseCastF32B16>(lo, even, m16);
+    Cast<bfloat16_t, float, kSparseCastF32B16Hi>(hi, odd, m16);
     Or((RegTensor<uint16_t> &)lo, (RegTensor<uint16_t> &)lo, (RegTensor<uint16_t> &)hi, m16);
     StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(nz + row * 16, lo, kHalfRows, m128);
 }
@@ -304,7 +315,7 @@ __aicore__ inline void NormalizeRowsNzVF(LocalTensor<bfloat16_t> &input,
         RegTensor<float> even, odd, sum0, sum1, one, scale;
         Duplicate(one, 1.0f, all);
         for (uint16_t row = 0; row < kChunk; ++row) {
-            GdnFwd32::LoadEvenOdd(src + static_cast<uint32_t>(row) * 128, even, odd, m16);
+            LoadEvenOddBf16(src + static_cast<uint32_t>(row) * 128, even, odd, m16);
             Mul(sum0, even, even, all);
             Mul(sum1, odd, odd, all);
             Add(sum0, sum0, sum1, all);
@@ -337,7 +348,7 @@ __aicore__ inline void ScaleVbNzVF(LocalTensor<bfloat16_t> &v,
         MaskReg m128 = UpdateMask<bfloat16_t>(n128);
         RegTensor<float> even, odd, scale;
         for (uint16_t row = 0; row < 32; ++row) {
-            GdnFwd32::LoadEvenOdd(src + static_cast<uint32_t>(row) * 128, even, odd, m16);
+            LoadEvenOddBf16(src + static_cast<uint32_t>(row) * 128, even, odd, m16);
             LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, b + firstRow + row);
             Mul(even, even, scale, all);
             Mul(odd, odd, scale, all);
@@ -649,8 +660,8 @@ __aicore__ inline void LoadNzEvenOdd(__ubuf__ bfloat16_t *nz, uint32_t row,
 {
     RegTensor<bfloat16_t> raw;
     LoadAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(raw, nz + row * 16, kHalfRows, m128);
-    Cast<float, bfloat16_t, GdnFwd32::kCastB162B32>(even, raw, m16);
-    Cast<float, bfloat16_t, GdnFwd32::kCastB162B32Hi>(odd, raw, m16);
+    Cast<float, bfloat16_t, kSparseCastB16F32>(even, raw, m16);
+    Cast<float, bfloat16_t, kSparseCastB16F32Hi>(odd, raw, m16);
 }
 
 __aicore__ inline void QHatExpNzVF(LocalTensor<bfloat16_t> &qHat,

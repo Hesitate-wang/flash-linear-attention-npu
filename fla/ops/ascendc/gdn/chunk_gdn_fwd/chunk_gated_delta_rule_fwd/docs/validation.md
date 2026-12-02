@@ -49,25 +49,6 @@ The development host is macOS without `ccec`, `ascendc++`, an Ascend toolkit or 
 5. Verify that key-64 tiling launches exactly `2*min(chainCount,AIC/2)` groups and that multi-pass schedules cover every dense or varlen chain exactly once.
 6. Measure Producer and Consumer separately with warmup 5 and 20 samples. Record min/median/mean/max and compare against the previous implementation without treating host-side checks as performance evidence.
 
-## 2026-12-02 optional-export hot-path regression and recovery
-
-Workload: Ascend 950, `B=1,Hk=Hv=1,T=8192,K=V=128,chunk=64`, default public output is only `o/final_state`. The measurements below are device results from the user's server, not from the macOS development host.
-
-| Implementation stage | End-to-end | Main signal |
-|---|---:|---|
-| Restored `74df471f` baseline | about 314–317 us | Reference |
-| Export logic inline in default hot functions | 348 us | Consumer VEC stayed flat, Scalar and I-cache increased, MTE2 lost overlap |
-| Export helpers marked `noinline` | about 327 us | Improved, but Consumer Scalar/I-cache remained above baseline |
-| Compile-time `WriteH` role dispatch once per pass | about 320 us | Accepted by the user as matching the baseline |
-
-Rules established by this A/B sequence:
-
-1. A runtime-false export branch is not free: its inlined conversion, addressing and synchronization code can change register allocation and delay MTE2 issue.
-2. `noinline` is only a partial isolation tool. A potential call in a hot function can still affect the surrounding calling convention and live ranges.
-3. Optional exports should be removed from the default specialization with `if constexpr`, dispatched at pass/role granularity. Do not instantiate the export call in the default hot loop.
-4. Assign exports to the role that already produces the data: Producer owns Q/K, g_cumsum, beta_eff and A; Consumer owns h and final_state.
-5. Deferred UB releases remain per parity/modulo slot and are drained at pass exit. The V-to-MTE3 visibility wait is separate from the later buffer-reuse wait and must not be removed.
-
 ## 2026-11-23 bare-run O precision localization
 
 - Fixed failure: `dense-tail`, `B=1`, `Hk=Hv=16`, `T=8192`, chunk 64, BF16 Q/K/V/O, FP32 initial/final state, seed 19, device 6, no warmup, one iteration, NPU-chain comparison with the existing `0.001/0.0001/0.1` tolerance. The bare run failed O with 218,998 mismatches and maximum mixed error 0.306; final_state passed. Historical passes under msprof are not bare-run evidence.
