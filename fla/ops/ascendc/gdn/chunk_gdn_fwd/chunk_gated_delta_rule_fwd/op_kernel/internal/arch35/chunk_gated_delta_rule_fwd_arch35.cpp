@@ -523,10 +523,10 @@ extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd(
             h, nullptr, o, initial_state, final_state, workspace};
         // RunSparsePipeline dispatches one producer and one consumer group per
         // chain, paired on adjacent cores (2g, 2g+1) for L2 locality.
-        RunSparseKey64(args, tiling);
+        GDN::RunSparseKey64(args, tiling);
     } else if (TILING_KEY_IS(32)) {
         KERNEL_TASK_TYPE(32, KERNEL_TYPE_MIX_AIC_1_2);
-        RunChunk32Kernel(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
+        GDN::RunChunk32Kernel(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
                          o, final_state, g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd,
                          h, beta_eff, tiling);
     } else if (TILING_KEY_IS(1)) {
