@@ -3238,18 +3238,23 @@ def npu_chunk_gated_delta_rule_fwd(
         state_tail = (v_dim, k_dim) if state_v_first else (k_dim, v_dim)
         h = _empty((batch, chunks, v_heads, *state_tail), q)
     layout_buffer = ctypes.create_string_buffer(layout.encode("utf-8"))
-    # Hats alias the original inputs when normalization is disabled.
-    q_hat = _empty(q_shape, q) if use_qk_l2norm_in_kernel and not is_chunk32 else (None if is_chunk32 else q)
-    k_hat = _empty(k_shape, k) if use_qk_l2norm_in_kernel and not is_chunk32 else (None if is_chunk32 else k)
+    # Match main: hats/rstd are public only when disable_recompute=True.
+    # Raw chunk64/128 hats alias the caller's q/k and have no ACLNN descriptors.
+    q_hat = (
+        _empty(q_shape, q) if use_qk_l2norm_in_kernel else q
+    ) if disable_recompute and not is_chunk32 else None
+    k_hat = (
+        _empty(k_shape, k) if use_qk_l2norm_in_kernel else k
+    ) if disable_recompute and not is_chunk32 else None
     norm_shape = (batch, k_heads, tokens)
     q_rstd = (
         _empty(norm_shape, q, dtype=torch.float32)
-        if use_qk_l2norm_in_kernel and not is_chunk32
+        if disable_recompute and use_qk_l2norm_in_kernel and not is_chunk32
         else None
     )
     k_rstd = (
         _empty(norm_shape, k, dtype=torch.float32)
-        if use_qk_l2norm_in_kernel and not is_chunk32
+        if disable_recompute and use_qk_l2norm_in_kernel and not is_chunk32
         else None
     )
     outputs = (o, final_state, g_cumsum, A, beta_eff, h, q_hat, k_hat, q_rstd, k_rstd)

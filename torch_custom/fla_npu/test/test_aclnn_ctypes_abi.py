@@ -328,7 +328,12 @@ class AclnnCtypesAbiTest(unittest.TestCase):
                             self.assertEqual(len(outputs), 10)
                             self.assertEqual(len(captured["args"]), 27)
                             q_hat, k_hat, q_rstd, k_rstd = outputs[6:]
-                            if enabled:
+                            if not training:
+                                for tensor in (q_hat, k_hat, q_rstd, k_rstd):
+                                    self.assertIsNone(tensor)
+                                for name in ("q_hat", "k_hat", "q_rstd", "k_rstd"):
+                                    self.assertIsNone(captured["tensors"][name])
+                            elif enabled:
                                 self.assertIsNot(q_hat, q)
                                 self.assertIsNot(k_hat, k)
                                 for tensor in (q_hat, k_hat):

@@ -138,7 +138,8 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
     if (requestedChunkSize != nullptr && *requestedChunkSize == CHUNK_32) {
         return TilingForChunkGatedDeltaRuleFwdChunk32(context);
     }
-    const bool *fusedPrepare = context->GetAttrs()->GetAttrPointer<bool>(9);
+    // fused_prepare follows upstream/main's 12-entry attribute prefix.
+    const bool *fusedPrepare = context->GetAttrs()->GetAttrPointer<bool>(12);
     if (fusedPrepare != nullptr && *fusedPrepare) {
         return TilingForChunkGatedDeltaRuleFwdSparse(context);
     }
