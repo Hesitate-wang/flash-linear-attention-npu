@@ -33,7 +33,11 @@ constexpr uint32_t kPUbGates = kPUbRatio + 2 * kPUbRatioSlotBytes;
 constexpr uint32_t kPUbGateSlotBytes = 2 * kKiB;
 constexpr uint32_t kPUbShift = kPUbGates + 3 * kPUbGateSlotBytes;
 constexpr uint32_t kPUbScratch = kPUbShift + 6 * 64 * sizeof(uint32_t);
+// Keep the optional public-cumsum conversion separate from GateRatioSafe's
+// scalar scratch. Both fit in the existing 512-byte tail after the scan indices.
+constexpr uint32_t kPUbCumsumExport = kPUbScratch + 64 * sizeof(float);
 constexpr uint32_t kPUbEnd = kPUbShift + 2 * kKiB;
+static_assert(kPUbCumsumExport + 64 * sizeof(float) <= kPUbEnd);
 constexpr uint32_t kPUbEye = kPUbEnd;
 // T and APrime own a private pair-parity region instead of borrowing the dead
 // halves of the normalized K slot. Splitting them off leaves the K/Q slots

@@ -24,6 +24,9 @@ constexpr int32_t kProdOutputMte3EventBase = 2;
 constexpr int32_t kProdExportReleaseEventIds[2] = {0, 1};
 // Gate exports use independent modulo-3 releases on MTE3->MTE2.
 constexpr int32_t kProdGateExportReleaseEventIds[3] = {2, 3, 4};
+// The exp2 public-cumsum conversion reuses one Vector-written staging buffer.
+// Its MTE3 read must retire before the next conversion on the same AIV.
+constexpr int32_t kProdCumsumExportMte3Event = 4;
 
 // Each pair lane owns a private L1 K/Q slot: the odd AIV's upload must never
 // overwrite the even chunk still feeding KKT/QK. A slot is reused three pairs
@@ -327,15 +330,20 @@ private:
         const uint32_t rows = static_cast<uint32_t>(window.rows);
         const int64_t offset = OffsetBht(loc_.batch, loc_.hv, window.tokenStart,
                                          td_.valueHeads, td_.tokens);
-        if (td_.writeGCumsum != 0 && td_.useExp2 != 0) {
-            CumsumToNaturalVF(ubScratch_, ubG_[gateSlot]);
+        const bool convertCumsum = td_.writeGCumsum != 0 && td_.useExp2 != 0;
+        LocalTensor<float> cumsumExport = ubScratch_[kChunk];
+        if (convertCumsum) {
+            // MTE3_MTE2 only protects the next raw-gate load. This staging
+            // buffer is overwritten by Vector, so it needs its own MTE3_V release.
+            WaitCumsumExportRelease();
+            CumsumToNaturalVF(cumsumExport, ubG_[gateSlot]);
         }
         SetFlag<HardEvent::V_MTE3>(3);
         WaitFlag<HardEvent::V_MTE3>(3);
         if (td_.writeGCumsum != 0) {
             LocalTensor<float> cumsum = ubG_[gateSlot];
             if (td_.useExp2 != 0) {
-                cumsum = ubScratch_;
+                cumsum = cumsumExport;
             }
             CopyUbToGm(gmGCumsum_, offset, cumsum, rows);
         }
@@ -343,6 +351,9 @@ private:
             CopyUbToGm(gmBetaEff_, offset, ubBeta_[gateSlot], rows);
         }
         ArmGateExportRelease(gateSlot);
+        if (convertCumsum) {
+            ArmCumsumExportRelease();
+        }
     }
 
     __aicore__ inline void WaitExportRelease(uint32_t slot)
@@ -377,6 +388,21 @@ private:
         gateExportReleaseArmed_[gateSlot] = true;
     }
 
+    __aicore__ inline void WaitCumsumExportRelease()
+    {
+        if (cumsumExportReleaseArmed_) {
+            WaitFlag<HardEvent::MTE3_V>(kProdCumsumExportMte3Event);
+            cumsumExportReleaseArmed_ = false;
+        }
+    }
+
+    __aicore__ inline void ArmCumsumExportRelease()
+    {
+        WaitCumsumExportRelease();
+        SetFlag<HardEvent::MTE3_V>(kProdCumsumExportMte3Event);
+        cumsumExportReleaseArmed_ = true;
+    }
+
     __aicore__ inline void DrainExportReleases()
     {
         for (uint32_t slot = 0; slot < 2; ++slot) {
@@ -385,6 +411,7 @@ private:
         for (uint32_t gateSlot = 0; gateSlot < 3; ++gateSlot) {
             WaitGateExportRelease(gateSlot);
         }
+        WaitCumsumExportRelease();
     }
 
     __aicore__ inline void IssueInputs(int64_t chunk, uint32_t rows)
@@ -664,6 +691,7 @@ private:
     uint32_t sub_{0};
     bool exportReleaseArmed_[2]{false, false};
     bool gateExportReleaseArmed_[3]{false, false, false};
+    bool cumsumExportReleaseArmed_{false};
 
     GlobalTensor<bfloat16_t> gmK_, gmQ_, gmT_, gmAPrime_, gmNormQ_, gmNormK_;
     GlobalTensor<bfloat16_t> gmQHat_, gmKHat_;
