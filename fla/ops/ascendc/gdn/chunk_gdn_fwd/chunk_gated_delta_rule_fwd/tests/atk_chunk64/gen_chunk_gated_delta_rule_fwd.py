@@ -207,6 +207,7 @@ def _base_spec(
         "cu": cu,
         "seed": seed,
         "g_range": [-g_amplitude, g_amplitude],
+        "beta_range": [-1.0, 1.0],
         "use_exp2": use_exp2,
         "use_qk_l2norm_in_kernel": ordinal % 3 != 0,
         "use_beta_sigmoid_in_kernel": ordinal % 4 == 0,
@@ -681,6 +682,14 @@ def _build_perf() -> list[dict]:
             seed=SEED_BASE + 600 + ordinal,
             ordinal=ordinal,
         )
+        # Perf/memory tasks should exercise the full shape without making the
+        # mathematical recurrence diverge. Signed random gates can keep
+        # exp(g)>1 for long spans and grow even an FP64 state beyond FP32 range.
+        # Keep the existing long-chain amplitude, but use non-positive decay
+        # logits and non-negative delta coefficients; accuracy profiles retain
+        # their original signed ranges.
+        spec["g_range"] = [spec["g_range"][0], 0.0]
+        spec["beta_range"] = [0.0, 1.0]
         spec["output_final_state"] = final
         spec["return_intermediate_states"] = False
         _validate_spec(spec)
@@ -721,7 +730,7 @@ def _inputs(spec: dict, *, extended: bool) -> list[dict]:
         _input("k", dtype, [-0.05, 0.05], input_type="tensor", shape=shapes["k"]),
         _input("v", dtype, [-0.05, 0.05], input_type="tensor", shape=shapes["v"]),
         _input("g", "fp32", list(spec["g_range"]), input_type="tensor", shape=shapes["g"]),
-        _input("beta", dtype, [-1, 1], input_type="tensor", shape=shapes["beta"]),
+        _input("beta", dtype, list(spec["beta_range"]), input_type="tensor", shape=shapes["beta"]),
         _input("scale", "float", SCALE),
         _input("chunk_size", "int", int(spec["chunk_size"])),
         _input("is_varlen", "bool", bool(spec["is_varlen"])),
@@ -834,7 +843,7 @@ def _configure_case(case_config, profile: dict, index: int):
         "k": (profile["dtype"], shapes["k"], [-0.05, 0.05]),
         "v": (profile["dtype"], shapes["v"], [-0.05, 0.05]),
         "g": ("fp32", shapes["g"], list(profile["g_range"])),
-        "beta": (profile["dtype"], shapes["beta"], [-1, 1]),
+        "beta": (profile["dtype"], shapes["beta"], list(profile["beta_range"])),
     }
     attrs = {
         "scale": ("float", SCALE),

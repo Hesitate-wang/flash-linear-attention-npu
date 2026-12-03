@@ -90,6 +90,12 @@ case 配置及首个错误索引的 `.pt` 现场文件，并在异常中打印�
 
 内存安全（`mssanitizer` 包裹 ATK `run` 任务）：
 
+perf/内存检测的随机输入使用非正 `g`、非负 `beta`，并保留长链 `g` 的幅度限制；
+通用 accuracy 用例仍覆盖带符号输入。这样约束的原因是长链递推的数值稳定性，不是
+chunk 内 `Exp(prefix)` 溢出：本地 FP64 逐 token 对照已复现带符号随机 `g` 会使数学
+state 超过 FP32 表示范围。执行器报告的 NaN/Inf 应先与该数值发散区分，它不是
+mssanitizer 已发现内存越界的证据。
+
 ```bash
 MSS_LOG="$PWD/atk_output/mssanitizer.log"
 mkdir -p ./atk_output && touch "$MSS_LOG"

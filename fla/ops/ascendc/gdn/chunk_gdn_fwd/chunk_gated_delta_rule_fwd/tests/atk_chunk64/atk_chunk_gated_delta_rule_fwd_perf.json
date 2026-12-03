@@ -98,8 +98,8 @@
           32
         ],
         "range_values": [
-          -1,
-          1
+          -0.1318526978733884,
+          0
         ],
         "backward": true,
         "align_32B": null,
@@ -116,7 +116,7 @@
           32
         ],
         "range_values": [
-          -1,
+          0,
           1
         ],
         "backward": true,
@@ -301,8 +301,8 @@
           32
         ],
         "range_values": [
-          -1,
-          1
+          -0.15467960838455727,
+          0
         ],
         "backward": true,
         "align_32B": null,
@@ -319,7 +319,7 @@
           32
         ],
         "range_values": [
-          -1,
+          0,
           1
         ],
         "backward": true,
