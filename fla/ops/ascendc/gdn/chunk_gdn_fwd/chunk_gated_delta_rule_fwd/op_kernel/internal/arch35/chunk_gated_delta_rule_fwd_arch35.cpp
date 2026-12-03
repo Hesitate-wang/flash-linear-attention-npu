@@ -471,7 +471,7 @@ __aicore__ inline void RunPhase6(
     }
 }
 
-__attribute__((noinline)) __aicore__ void RunSparseKey64(
+__attribute__((always_inline)) __aicore__ inline void RunSparseKey64(
     const GdnChunk64Sparse::PhaseArgs &args, GM_ADDR tiling)
 {
     GET_TILING_DATA_WITH_STRUCT(GdnChunk64Sparse::FusedTilingData, fusedTiling, tiling);
