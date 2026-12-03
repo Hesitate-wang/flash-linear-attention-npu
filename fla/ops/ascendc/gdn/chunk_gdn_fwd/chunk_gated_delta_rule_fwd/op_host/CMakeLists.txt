@@ -13,6 +13,11 @@ add_modules_sources(OPTYPE chunk_gated_delta_rule_fwd ACLNNTYPE aclnn_exclude)
 add_ops_compile_options(
     OP_NAME ChunkGatedDeltaRuleFwd
     OPTIONS --cce-auto-sync=off
+            -I${OPS_ADV_CATLASS_INC}
+            # Additional compiler inputs: these implementations are separate
+            # translation units, not headers included by the dispatcher.
+            ${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_32.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_64.cpp
             -Wno-deprecated-declarations
             -I${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel/internal/coefficient_generation
             -I${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel/internal/coefficient_generation/gated_delta_rule_solve_tri

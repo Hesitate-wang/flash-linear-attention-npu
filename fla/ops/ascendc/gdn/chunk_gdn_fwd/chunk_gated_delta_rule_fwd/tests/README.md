@@ -9,6 +9,11 @@
 
 不指定任何 compare 选项时保持默认的 DUT+CPU 轻量模式。Prepare → FwdH → FwdO 拼接只在显式指定 `--compare-chain` 时运行。
 
+## chunk64 ATK 测试
+
+`atk_chunk64/` 保存 chunk64 的 ATK 泛化生成器、执行器、双标杆参考、smoke 和性能用例；
+生成、精度、确定性、MSS、性能与显存检测用法见 [atk_chunk64/README.md](atk_chunk64/README.md)。
+
 ## 环境
 
 需要：
