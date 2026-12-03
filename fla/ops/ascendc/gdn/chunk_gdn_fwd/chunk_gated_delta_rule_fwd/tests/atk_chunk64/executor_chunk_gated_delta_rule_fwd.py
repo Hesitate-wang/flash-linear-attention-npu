@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import os
+import time
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -283,13 +286,42 @@ class FunctionApi(BaseApi):
                 invalid = ~torch.isfinite(output32)
                 first_index = tuple(int(i) for i in torch.nonzero(invalid)[0].tolist())
                 first_value = float(output32[invalid][0])
+                dump_info = ""
+                dump_dir = os.environ.get("GDN_ATK_FAILURE_DUMP")
+                if dump_dir:
+                    try:
+                        dump_path = Path(dump_dir).expanduser().resolve()
+                        dump_path.mkdir(parents=True, exist_ok=True)
+                        dump_file = dump_path / (
+                            f"case{self._case_id}_{self._role}_output{index}_"
+                            f"{os.getpid()}_{time.time_ns()}.pt"
+                        )
+                        torch.save(
+                            {
+                                "case_id": self._case_id,
+                                "role": self._role,
+                                "case": dict(self._case.__dict__),
+                                "output_names": self._output_names,
+                                "bad_output_index": index,
+                                "first_index": first_index,
+                                "first_value": first_value,
+                                "inputs": self._inputs,
+                                "outputs": tuple(
+                                    item.detach().cpu().contiguous() for item in outputs
+                                ),
+                            },
+                            dump_file,
+                        )
+                        dump_info = f", failure_dump={dump_file}"
+                    except Exception as exc:
+                        dump_info = f", failure_dump_error={exc!r}"
                 raise RuntimeError(
                     f"case={self._case_id} role={self._role} "
                     f"output[{index}]({self._output_names[index]}) 包含 NaN/Inf: "
                     f"shape={tuple(output.shape)}, nan={int(torch.isnan(output32).sum())}, "
                     f"inf={int(torch.isinf(output32).sum())}, "
                     f"first_index={first_index}, first_value={first_value}, "
-                    f"cu_seqlens={self._case.cu_seqlens}"
+                    f"cu_seqlens={self._case.cu_seqlens}{dump_info}"
                 )
             # 保持各角色的原始输出格式，ATK 在比较侧自行处理 dtype 转换。
             normalized.append(output.contiguous())

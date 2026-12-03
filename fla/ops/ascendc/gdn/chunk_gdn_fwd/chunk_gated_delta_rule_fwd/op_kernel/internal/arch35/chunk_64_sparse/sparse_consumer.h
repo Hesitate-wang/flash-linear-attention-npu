@@ -23,6 +23,10 @@ constexpr uint16_t kConsRight1 = 8;
 constexpr uint16_t kConsP1 = 9;
 constexpr uint16_t kConsS = 10;
 constexpr uint16_t kConsU = 11;
+// Tail T padding is cleared by both AIVs before the even-lane AIC loads the
+// pair's T tiles. Keep this MTE2-ordered hand-off independent of kConsS, whose
+// MTE1 wait protects the H operands in RunCubeQs.
+constexpr uint16_t kConsTailT = 12;
 constexpr uint16_t kConsS1 = 0;
 constexpr uint16_t kConsQExp = 7; // Continuous GM->L1 DataCopy reserves mode-4 flags 1/17.
 // V ready events per parity slot; K uses 0/1, initial state 2, Q 4/5.
@@ -434,6 +438,10 @@ private:
     __aicore__ inline void RunAivPrepare(int64_t chunk)
     {
         if (chunk + 1 < loc_.chunks) {
+            // Publish tail padding before AfterWu waits for the current P/D/O.
+            // The even-lane AIC may need this flag during this same iteration's
+            // paired T loads, so publishing it after those waits would deadlock.
+            PrepareTailT(chunk + 1);
             // Consume this gate's publication before IssueGateInputs reuses
             // the single event ID, keeping the ID in strict set/wait
             // alternation. Gate chunk+2 still lands a full iteration early.
@@ -511,18 +519,26 @@ private:
         ArmHExportRelease();
     }
 
-    __aicore__ inline void PrepareCurrentState(int64_t chunk, bool applyDecay = true)
+    __aicore__ inline void PrepareTailT(int64_t chunk)
     {
         const ChunkWindow window = WindowOf(loc_, chunk);
-        const uint32_t firstRow = sub_ * kHalfRows;
-        if (window.rows < kChunk) {
-            // LoadT reads only valid rows. Clear the padded L1 rows before the
-            // kConsS publication, which precedes this chunk's mode-0/LoadT.
-            Duplicate(ubZeroBf_, static_cast<bfloat16_t>(0), kHalfRows * kChunk);
-            SetFlag<HardEvent::V_MTE3>(0);
-            WaitFlag<HardEvent::V_MTE3>(0);
-            CopyNzToL1(l1T_[0], ubZeroBf_, kHalfRows, kChunk, kChunk, firstRow);
+        if (window.rows == kChunk) {
+            return;
         }
+        const uint32_t firstRow = sub_ * kHalfRows;
+        // LoadT reads only valid rows. Clear this parity slot's padded L1 rows
+        // before publishing the MTE2-ordered readiness flag. This is required
+        // for every tail chunk, not just the single-chunk prologue.
+        Duplicate(ubZeroBf_, static_cast<bfloat16_t>(0), kHalfRows * kChunk);
+        SetFlag<HardEvent::V_MTE3>(0);
+        WaitFlag<HardEvent::V_MTE3>(0);
+        CopyNzToL1(l1T_[chunk & 1], ubZeroBf_, kHalfRows, kChunk, kChunk, firstRow);
+        AivPublish(kConsTailT);
+    }
+
+    __aicore__ inline void PrepareCurrentState(int64_t chunk, bool applyDecay = true)
+    {
+        PrepareTailT(chunk);
         PrepareCurrentStateHalf(chunk, 0, applyDecay);
         PrepareCurrentStateHalf(chunk, 1, applyDecay);
     }
@@ -940,9 +956,17 @@ private:
                 WaitFlag<HardEvent::MTE1_MTE2>(0);
                 WaitFlag<HardEvent::MTE1_MTE2>(1);
             }
+            if (WindowOf(loc_, chunk).rows < kChunk) {
+                // The AIVs' zero fill must retire before this MTE2 load. Do not
+                // borrow kConsS: its MTE1 wait still protects H in RunCubeQs.
+                AicWaitBoth<PIPE_MTE2>(kConsTailT);
+            }
             LoadT(chunk);
             SetFlag<HardEvent::MTE2_MTE1>(0);
             if (chunk + 1 < loc_.chunks) {
+                if (WindowOf(loc_, chunk + 1).rows < kChunk) {
+                    AicWaitBoth<PIPE_MTE2>(kConsTailT);
+                }
                 LoadT(chunk + 1);
                 SetFlag<HardEvent::MTE2_MTE1>(1);
             }

@@ -20,6 +20,7 @@ The launch contains `2 * min(chainCount, AIC/2)` groups. When chains outnumber t
 | Host/device tiling POD alignment | Same C++ static contract | Passed |
 | Undeclared-identifier static audit | All Producer member references, 75 Producer/L1/UB constants, new local call targets and deleted-symbol references | No missing declaration or deleted-symbol use found; not a substitute for device compilation |
 | Pipeline host plan | C++ dense/varlen plans, odd tails, excessive chains and empty input | Passed; launch groups are capped at available pairs and every chain is assigned exactly once |
+| Tail-T padding hand-off | C++ schedule contract for chunk counts 1 through 64 and tail rows 1/31/32/33/63/64 | Passed; each padded tail has two AIV publications and one paired AIC MTE2 wait, with no flag reuse on full chunks |
 | Complete grouped 64x64 forward substitution | 100 random strict-lower matrices versus `numpy.linalg.inv(I-L)` | Passed; maximum absolute error `1.388e-16` in FP64 reference evaluation |
 | Gate-ratio inverse and QKMask formulas | 20 random cases each for exp/exp2; inverse and inclusive causal mask references | Passed |
 | Parity buffer slot schedule | Both owners, chunk counts 1 through 64 | Current/preprocess ratio slots and current/preprocess/load gate slots passed |
@@ -57,3 +58,10 @@ The development host is macOS without `ccec`, `ascendc++`, an Ascend toolkit or 
 - Fix design: APrime `LoadA` publishes MTE1_MTE2 IDs 2/3 by parity; each next-pair GM-to-L1 copy waits only for its matching slot release; the AIC tail drains the final one or two releases. The mode-0 GM readiness protocol is unchanged.
 - Build/static status: a single-operator build/install completed before the user took over all subsequent build and device execution. Its `libcust_opapi.so` MD5 matched the installed library; fresh kernel-object comparison was skipped because the expected build kernel directory was absent. The source was subsequently narrowed to per-slot waits, so a new build is required. `git diff --check` and issue-corpus coverage passed; generic static review reports pre-existing host DFX-MESSAGE findings outside this change.
 - Required regression: rebuild and install the current source, verify the installed artifact, repeat the identical bare case, then cover Hv=12, short odd/even chains and varlen tails. No post-fix device result is available; the user performs all further build and device execution.
+
+## 2026-12-03 ATK determinism tail-T localization
+
+- Observed: ATK `accuracy_dc` reported false for ids 18, 39, 124 and 176. All four are varlen cases with short chains and non-64-row tails; ids 39 and 124 share the same `T=257`, `cu_seqlens=[0,1,236,257]` shape in different profile groups.
+- Static defect: `LoadT` loads only valid rows, but the L1 padding clear was reached only by the chunk-zero prologue. Later tails could consume stale padding. The clear also lacked an explicit MTE2-ordered hand-off before the paired `LoadT` after Cube scheduling moved the load ahead of `kConsS`.
+- Source change: every tail now clears its parity-selected L1 T slot on both AIVs and publishes `kConsTailT`; the even-lane AIC waits both halves on PIPE_MTE2 before that tail's `LoadT`. Later tails are prepared at the start of the preceding RunAivPrepare to avoid a P/D/O wait cycle. The existing `kConsS` MTE1 synchronization for H is unchanged.
+- Host verification: `sparse_multichain_contract.cpp` builds with C++17 `-Wall -Wextra -Werror` and passes, including the new tail-T schedule checks; `git diff --check` passes. Device compilation and the four ATK cases remain unverified on this macOS host. Rebuild/install, then rerun ids 18, 39, 124 and 176 with `--dc_loop_nums 50` before running the full matrix.

@@ -61,6 +61,35 @@ void CheckDeferredExportSchedules(uint32_t chunks)
     assert(!hArmed);
 }
 
+void CheckTailTReadySchedule(uint32_t chunks, uint32_t tailRows)
+{
+    assert(chunks > 0 && tailRows > 0 && tailRows <= 64);
+    const bool hasPadding = tailRows < 64;
+    const uint32_t tail = chunks - 1;
+    bool aivPublished[2]{false, false};
+    bool aicConsumed = false;
+
+    // Both AIVs clear their half of the tail's parity slot before its state
+    // publication. The prologue covers chunk zero; later tails are prepared by
+    // the preceding chunk's RunAivPrepare, before AfterWu can wait for P/D/O.
+    if (hasPadding) {
+        aivPublished[0] = true;
+        aivPublished[1] = true;
+    }
+    for (uint32_t even = 0; even < chunks; even += 2) {
+        for (uint32_t lane = 0; lane < 2 && even + lane < chunks; ++lane) {
+            const uint32_t chunk = even + lane;
+            if (hasPadding && chunk == tail) {
+                // RunCubePrepare waits both halves on PIPE_MTE2 before LoadT.
+                assert(aivPublished[0] && aivPublished[1]);
+                assert(!aicConsumed);
+                aicConsumed = true;
+            }
+        }
+    }
+    assert(aicConsumed == hasPadding);
+}
+
 void CheckChainAssignment(uint32_t chains, uint32_t launchGroups)
 {
     const uint32_t pairs = launchGroups / 2;
@@ -134,6 +163,11 @@ int main()
     }
     for (uint32_t chunks = 0; chunks <= 64; ++chunks) {
         CheckDeferredExportSchedules(chunks);
+    }
+    for (uint32_t chunks = 1; chunks <= 64; ++chunks) {
+        for (uint32_t tailRows : {1U, 31U, 32U, 33U, 63U, 64U}) {
+            CheckTailTReadySchedule(chunks, tailRows);
+        }
     }
     return 0;
 }

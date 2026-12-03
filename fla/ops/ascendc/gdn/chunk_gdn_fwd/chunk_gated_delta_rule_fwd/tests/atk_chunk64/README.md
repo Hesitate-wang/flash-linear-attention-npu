@@ -83,6 +83,11 @@ atk node --name npu_dut --backend npu --devices 0 --output_path ./atk_output/acc
     -p ./executor_chunk_gated_delta_rule_fwd.py -s 0 -e 255
 ```
 
+偶发 NaN/Inf 可在运行前设置 `GDN_ATK_FAILURE_DUMP="$PWD/atk_output/nonfinite"`。
+仅当执行器检测到非有限输出时，才会在该目录保存包含实际输入、全部公开输出、
+case 配置及首个错误索引的 `.pt` 现场文件，并在异常中打印文件路径；不设置该变量时
+不保存额外文件。单次复跑通过不能排除时序问题，建议结合上述 `accuracy_dc` 循环捕获现场。
+
 内存安全（`mssanitizer` 包裹 ATK `run` 任务）：
 
 ```bash
