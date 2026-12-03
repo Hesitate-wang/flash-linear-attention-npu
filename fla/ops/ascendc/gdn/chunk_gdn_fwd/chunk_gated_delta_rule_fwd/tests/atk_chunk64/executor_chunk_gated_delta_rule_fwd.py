@@ -278,8 +278,19 @@ class FunctionApi(BaseApi):
             if self._output_names[index] == "A":
                 # 在同步和回传后做 CPU 侧契约掩码，避免额外 NPU 算子污染 profile。
                 output = mask_a_contract(output, self._case)
-            if not bool(torch.isfinite(output.float()).all()):
-                raise RuntimeError(f"output[{index}] 包含 NaN/Inf")
+            output32 = output.float()
+            if not bool(torch.isfinite(output32).all()):
+                invalid = ~torch.isfinite(output32)
+                first_index = tuple(int(i) for i in torch.nonzero(invalid)[0].tolist())
+                first_value = float(output32[invalid][0])
+                raise RuntimeError(
+                    f"case={self._case_id} role={self._role} "
+                    f"output[{index}]({self._output_names[index]}) 包含 NaN/Inf: "
+                    f"shape={tuple(output.shape)}, nan={int(torch.isnan(output32).sum())}, "
+                    f"inf={int(torch.isinf(output32).sum())}, "
+                    f"first_index={first_index}, first_value={first_value}, "
+                    f"cu_seqlens={self._case.cu_seqlens}"
+                )
             # 保持各角色的原始输出格式，ATK 在比较侧自行处理 dtype 转换。
             normalized.append(output.contiguous())
         return normalized[0] if len(normalized) == 1 else tuple(normalized)
