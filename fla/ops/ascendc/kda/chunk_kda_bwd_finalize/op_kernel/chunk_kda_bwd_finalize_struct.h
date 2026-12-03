@@ -9,7 +9,7 @@
 
 namespace KDA {
 
-// Shared A5 Host/device tiling for the complete finalize kernel.
+// Shared A5/A6 Host/device tiling for the complete finalize kernel.
 struct ChunkKdaBwdFinalizeTilingData {
     int64_t B;
     int64_t NQ;
@@ -31,6 +31,10 @@ struct ChunkKdaBwdFinalizeTilingData {
     uint32_t useExp2;
     uint32_t stateVFirst;
     uint32_t outputTokenMajor;
+    uint32_t qkTokenMajor = 0;
+    uint32_t vTokenMajor = 0;
+    uint32_t rawTokenMajor = 0;
+    uint32_t gateOutputTokenMajor = 0;
     uint32_t betaMode;
     float scale;
     float lowerBound;

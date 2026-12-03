@@ -4,6 +4,7 @@
 
 | 产品 | 支持 |
 | --- | :---: |
+| Ascend 960DT | √ |
 | Ascend 950PR/Ascend 950DT | √ |
 | Atlas A3 训练/推理系列 | √ |
 | Atlas A2 训练/推理系列 | √ |
@@ -19,8 +20,18 @@
 计算为：
 
 ```text
-y[t] = activation(sum(weight[j] * x[t-j]) + bias)
+y[t] = activation(sum_{j=0}^{W-1} weight[j] * x[t - (W-1) + j] + bias)
 ```
+
+`weight` 按 `(W,D)` 存储，`weight[W-1]` 对应当前 token `x[t]`，`weight[0]` 对应窗口内最早的
+token `x[t-(W-1)]`。该索引方向与 `fla/ops/triton/triton_core/causal_conv1d.py` 的参考实现
+（按 `i_w + W - 1` 取权重）一致。
+
+当 `t < W-1`（即 `t - (W-1) < 0`）时，窗口左侧会越过输入起点：
+
+- 无初始状态（FN 未提供 `convStates`，或 `hasInitialState` 为 false）时，越界部分按 0 补齐；
+- 有初始状态（FN 提供 `convStates` 且 `hasInitialState` 为 true，或 UPDATE/decode 模式）时，
+  使用 `convStates` 中保存的前 `W-1` 个历史 token 参与计算。
 
 卷积宽度支持 2、3、4，`D` 必须是 16 的倍数，数据 dtype 支持 FP16 和 BF16。
 
@@ -39,7 +50,7 @@ y[t] = activation(sum(weight[j] * x[t-j]) + bias)
 | `*Cpu` | Optional INT64 aclIntArray | Host-array metadata 输入；FN/UPDATE 保留该形式且不产生 warning。 |
 | `activation` | string | `"none"`、`"silu"` 或 `"swish"`。 |
 | `padSlotId` | int64 | FN padding 索引；raw 默认 `-1`。 |
-| `nullBlockId` | int64 | 保留空状态块；负值禁用。 |
+| `nullBlockId` | int64 | 保留空状态块；算子属性默认 `0`，负值禁用。 |
 | `runMode` | int64 | `0` 为 FN，`1` 为 UPDATE。 |
 | `headNum` | int64 | FN 输出分头；`0` 保持扁平输出。 |
 | `maxQueryLen` | int64 | UPDATE 变长模式的最大分段长度上界；其他模式为 `-1`。 |

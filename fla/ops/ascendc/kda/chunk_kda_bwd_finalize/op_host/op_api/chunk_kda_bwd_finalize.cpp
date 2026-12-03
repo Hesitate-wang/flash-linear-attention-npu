@@ -1,3 +1,4 @@
+#include "op_common/log/log.h"
 #include "chunk_kda_bwd_finalize.h"
 #include <cstring>
 #include <vector>
@@ -25,7 +26,7 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
     const aclTensor *dqOut, const aclTensor *dkOut, const aclTensor *dvOut,
     const aclTensor *dBetaOut, const aclTensor *dGOut,
     const aclTensor *dALogOut, const aclTensor *dDtBiasOut,
-    aclOpExecutor *executor)
+    aclOpExecutor *executor, const char *modelLayout)
 {
     L0_DFX(ChunkKdaBwdFinalize,
            q, k, v, gk, rawG, beta, aLog, dtBias, akk,
@@ -38,14 +39,16 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
            dqOut, dkOut, dvOut, dBetaOut, dGOut, dALogOut, dDtBiasOut);
     const std::array<const aclTensor *, 7> empty{};
     if (allowNegEigval && !useBetaSigmoidInKernel) {
-        OP_LOGE(ACLNN_ERR_PARAM_INVALID,
-                "allowNegEigval=true requires useBetaSigmoidInKernel=true");
-        return empty;
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "ChunkKdaBwdFinalize", "allowNegEigval",
+            "actual=true; expected false unless use_beta_sigmoid_in_kernel=true");
+            return empty;
     }
 #ifndef KDA_BWD_STAGES_ARCH22
     if (useBetaSigmoidInKernel) {
-        OP_LOGE(ACLNN_ERR_PARAM_INVALID,
-                "A5 finalize: use_beta_sigmoid_in_kernel=true is reserved but not supported");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "ChunkKdaBwdFinalize", "use_beta_sigmoid_in_kernel",
+            "actual=true; expected false (reserved but not supported on the current platform)");
         return empty;
     }
 #endif
@@ -60,7 +63,7 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
     for (auto *output : requested) if (!output) return empty;
     // Generate metadata once on Host; both direct L0 and ACLNN use this path.
     if (cuSeqlensOptional) {
-        const int64_t tokens = q->GetViewShape().GetDim(rank - 2);
+        const int64_t tokens = gk->GetViewShape().GetDim(rank - 2);
         const size_t size = cuSeqlensOptional->Size();
         if (tokens <= 0 || chunkSize != 64 || size < 2 ||
             (!rank3 && q->GetViewShape().GetDim(0) != 1) ||
@@ -95,8 +98,10 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
         cuTensor = executor->ConvertToTensor(cuSeqlensOptional, DataType::DT_INT64);
         indicesTensor = executor->ConvertToTensor(chunkIndicesOptional, DataType::DT_INT64);
         if (cuTensor == nullptr || indicesTensor == nullptr) {
-            OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "failed to convert KernelC metadata");
-            return {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                "ChunkKdaBwdFinalize", "KernelC metadata",
+                "internal stage execution failed");
+                return {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
         }
         for (const aclTensor *tensor : {cuTensor, indicesTensor}) {
             auto *mutableTensor = const_cast<aclTensor *>(tensor);
@@ -113,10 +118,11 @@ const std::array<const aclTensor *, 7> ChunkKdaBwdFinalize(
         OP_OUTPUT(dqOut, dkOut, dvOut, dBetaOut, dGOut, dALogOut, dDtBiasOut),
         OP_ATTR(scale, lowerBound, chunkSize, safeGate,
                 useGateInKernel, useExp2, stateVFirst,
-                useBetaSigmoidInKernel, allowNegEigval, outputLayout));
+                useBetaSigmoidInKernel, allowNegEigval, outputLayout, modelLayout));
     if (ret != ACLNN_SUCCESS) {
-        OP_LOGE(ACLNN_ERR_PARAM_INVALID,
-                "ADD_TO_LAUNCHER_LIST_AICORE ChunkKdaBwdFinalize failed");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            "ChunkKdaBwdFinalize", "Kernel Launch",
+            "kernel launch failed");
         return {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     }
     return requested;

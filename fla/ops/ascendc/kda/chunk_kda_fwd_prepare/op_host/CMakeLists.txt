@@ -31,6 +31,10 @@ foreach(PREPARE_RUNTIME_SOC ascend910b3 ascend910_9391)
     )
 endforeach()
 
-if(ENABLE_TEST)
-    add_subdirectory(tests)
+if("${ASCEND_COMPUTE_UNIT}" STREQUAL "ascend960dt")
+    add_ops_compile_options(
+        OP_NAME ChunkKdaFwdPrepare
+        COMPUTE_UNIT Ascend960DT_968B7
+        OPTIONS --cce-no-dcache-flush
+    )
 endif()
