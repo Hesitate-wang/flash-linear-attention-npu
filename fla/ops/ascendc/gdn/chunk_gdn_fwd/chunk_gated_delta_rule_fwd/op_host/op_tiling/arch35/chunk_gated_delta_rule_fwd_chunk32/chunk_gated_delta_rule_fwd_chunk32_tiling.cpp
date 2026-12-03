@@ -306,16 +306,48 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     // count for packed input. All layouts use one task per sequence and value head.
     const uint64_t taskCount = static_cast<uint64_t>(stateBatch) * static_cast<uint64_t>(valueHeads);
 
+    const uint64_t chunksPerBatch = (static_cast<uint64_t>(tokens) + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    const uint64_t totalChunks = hasCu ? static_cast<uint64_t>(chunkShape->GetStorageShape().GetDim(0) / 2)
+                                       : static_cast<uint64_t>(batch) * chunksPerBatch;
+    if (taskCount == 0 || taskCount > static_cast<uint64_t>(kU32Max) ||
+        totalChunks > static_cast<uint64_t>(kU32Max)) {
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+            OP_NAME, "taskCount,totalChunks", "task or chunk count is out of range",
+            "both counts must be positive and fit in uint32");
+        return ge::GRAPH_FAILED;
+    }
+
     uint32_t aicNum = 1;
     uint64_t workspaceBytes = DEFAULT_WORKSPACE_BYTES;
     const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
     workspaceBytes = platform.GetLibApiWorkSpaceSize();
     aicNum = std::max<uint32_t>(static_cast<uint32_t>(platform.GetCoreNumAic()), 1U);
-    const uint32_t blockDim = static_cast<uint32_t>(std::min<uint64_t>(taskCount, aicNum));
+    const bool pipeline = taskCount <= static_cast<uint64_t>(aicNum / 2U);
+    const uint32_t blockDim = pipeline ? static_cast<uint32_t>(2U * taskCount)
+                                       : static_cast<uint32_t>(std::min<uint64_t>(taskCount, aicNum));
     tiling->coreNum = blockDim;
+    tiling->pipeline = pipeline ? 1U : 0U;
+    tiling->taskNum = static_cast<uint32_t>(taskCount);
+    tiling->totalChunks = static_cast<uint32_t>(totalChunks);
+    tiling->maxChunks = static_cast<uint32_t>(chunksPerBatch);
+    if (pipeline) {
+        // Q/K keep the 8448-byte padded-NZ UB representation. T/APrime are
+        // independent 32x32 BF16 ND tiles. Unique records need no GM free flag.
+        constexpr uint64_t kPaddedNzBytes = 8448ULL;
+        constexpr uint64_t kMatrixBytes = CHUNK_SIZE * CHUNK_SIZE * sizeof(uint16_t);
+        constexpr uint64_t kRecordBytes = 2ULL * kPaddedNzBytes + 2ULL * kMatrixBytes;
+        const uint64_t records = totalChunks * static_cast<uint64_t>(valueHeads);
+        if (records > (UINT64_MAX - workspaceBytes) / kRecordBytes) {
+            OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
+                OP_NAME, "workspace", "pipeline workspace size overflow",
+                "the exchange records exceed the uint64 workspace range");
+            return ge::GRAPH_FAILED;
+        }
+        workspaceBytes += records * kRecordBytes;
+    }
     size_t *workspace = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspace);
-    workspace[0] = workspaceBytes;
+    workspace[0] = static_cast<size_t>(workspaceBytes);
     context->SetTilingKey(TILING_KEY);
     context->SetBlockDim(blockDim);
     context->SetScheduleMode(1);

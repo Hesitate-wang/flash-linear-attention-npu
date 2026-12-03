@@ -1,4 +1,6 @@
-# Arch35 Chunk64 Sparse GDN Forward Design
+# Arch35 Sparse GDN Forward Design
+
+方案设计规则版本：V2
 
 ## 1. Scope
 
@@ -102,3 +104,85 @@ T and APrime mode-0 generations are pair-granular: every AIC joins once per pair
 ## 8. Numeric order
 
 KKT, QKT, gate processing, gate ratios and the complete inverse remain FP32. Inverse clamping is applied only while constructing L; the shared QKMask ratio remains unmodified. T and APrime are BF16. Consumer W/U and subsequent Cube operations use BF16 inputs with FP32 accumulation. Kbg's negation changes only representation: `U + (-trueW)@S` is algebraically identical to `U - trueW@S`.
+
+## 9. Chunk32 low-parallelism producer/consumer route
+
+### 9.1 Scope and task mapping
+
+This route changes no public interface, CPU golden, numerical formula or output ownership. For fixed length, `chainCount=B*Hv`; for packed input, `chainCount=sequenceCount*Hv`. When `chainCount<=AIC/2`, host launches exactly `2*chainCount` MIX groups. Group `2*i` is the Producer and group `2*i+1` is the Consumer of chain `i=(sequence,hv)`. Other shapes retain the upstream grid-stride single-group implementation, including the `00e7284e` packed-task mapping.
+
+`maxChunks=ceil(T/32)` is the common synchronization round bound and `totalChunks` is the packed sum of per-sequence chunk counts. Empty sequences remain real Consumer chains and are not compacted out of `taskCount`: they join normal cross-core generations but skip actual KKT/inverse/H/O computation, while Consumer AIV writes their initial or zero final state. Both roles iterate all global generations for short and empty chains. Existing fast/general templates, export bits, GVA mapping, `egUseDiff_`, stateVFirst and H-export lifetime rules remain active.
+
+### 9.2 Stage and workspace layout
+
+| Stage | Group / unit | Operation | Result |
+| --- | --- | --- | --- |
+| P0 | Producer parity-owner AIV | Raw Q/K/gate/beta load, L2 normalization and public L2/gate/beta exports | Padded normalized K/Q NZ in local L1 and GM |
+| P1 | Producer AIC | `KKT=K@K^T`, `QKT=Q@K^T`; BF16 inputs and FP32 accumulation | FP32 KKT/QK in owner AIV UB |
+| P2 | Producer owner AIV | Safe gate-ratio selection, 32x32 inverse, causal mask and public A export | BF16 T/APrime GM records |
+| C0 | Consumer parity-owner AIV | Load normalized K/Q and raw V/gate/beta; recompute sigmoid/cumsum and derive Kbg/QExp/Vb | Consumer-local L1 operands |
+| C1 | Consumer AIC + both AIV | `U=T@Vb`, `W=T@Kbg`, `VNew=U+W@H` | VNew/VNewG and recurrent state |
+| C2 | Consumer AIC + both AIV | `O=APrime@VNew+QExp@H`, `D=K^T@VNewG` | Public O/H/final state |
+
+Producer and Consumer retain the existing UB/L1/L0 absolute maps. The pipeline adds only GM workspace; public A remains optional and is never used as the T exchange buffer. Normalized Q/K records preserve the current 32-row padded-NZ UB representation: eight panels, each with 32 data blocks and one 32-byte bank pad, totaling 8448 bytes. This avoids the tight-NZ stride mismatch in the earlier abandoned implementation.
+
+With `R=totalChunks*Hv`, byte regions are `[0,8448R)` for Q, `[8448R,16896R)` for K, `[16896R,18944R)` for T and `[18944R,20992R)` for APrime. Records are chunk-major and head-second; varlen uses the same packed chunk prefix as H export. Every record has one producer and one consumer, so no GM overwrite acknowledgement is needed. Only flag-generation credits and Consumer L1 slots require release tracking.
+
+### 9.3 Synchronization and lifetime
+
+Mode-4 remains group-local and owner-specific. AIV publishes base IDs to its AIC; AIC waits or publishes with the existing owner `+16` convention. Cross-group mode-0 production and consumption use separate set/wait sites.
+
+| Channel | IDs / scope | Producer | Consumer |
+| --- | --- | --- | --- |
+| normalized K/Q | AIV mode-0 K `{10,11}`, Q `{14,15}`, selected by `pair&1` | MTE3 set after the padded-NZ GM store; pair `p>=2` first drains `p-2` | Both AIVs join once per global pair on MTE2, then return `p+2` credit when present |
+| T pair | AIC mode-0 `{7,12}` | MTE2 set after mode-2 aggregates both owner AIV stores | AIC joins before even/odd GM loads and returns `p+2` |
+| APrime pair | AIC mode-0 `{13,14}` | FIX set after mode-2 aggregation and KKT/QK UB backpressure | AIC joins before the pair GM loads and returns `p+2` |
+| T/APrime pair completion | Producer mode-2 flags 2/4 | Each valid AIV posts after its store; AIV1 posts an odd-tail dummy | Producer AIC waits once per valid local pair |
+
+Consumer primes generations 0/1; Producer drains the final one or two generations. Dummy rounds contain no GM access but retain the same credit order. Consumer T/APrime L1 slots use parity. `MTE2_MTE1{0,1}` and `{2,3}` are ready events; `MTE1_MTE2{0,1}` and `{2,3}` are independent releases after the final L1-to-L0 read. A later same-slot GM copy waits only its matching release, and the chain tail drains the final active slots.
+
+Consumer uses the existing `WaitHForWH`, H-export and `DrainExport` behavior. Producer writes hats/rstd/g_cumsum/beta_eff/A; Consumer writes O/H/final_state. Consumer Kbg/QExp are computed from BF16 normalized records, adding one BF16 rounding relative to the original register-local scaling. All other formulas and FP32 state accumulation order are unchanged.
+
+### 9.4 Schedule
+
+```text
+Producer AIV lane s:
+  if chunk s exists: load(s), normalize/publish K/Q(s)
+  for c=s; c<localChunks; c+=2:
+    if c+2 exists: issue raw load(c+2)
+    wait local KKT(c) -> write T(c) -> set mode-2 T
+    wait local QK(c)  -> write APrime(c) -> set mode-2 APrime
+    if c+2 exists: normalize/publish K/Q(c+2)
+  publish dummy normalized K/Q generations and drain final credits/exports
+
+Producer AIC:
+  for p=0..globalPairs-1:
+    if p>=2: wait T/APrime credits for p-2
+    run KKT/QK for valid chunks 2p and 2p+1
+    for a local pair: wait both T stores, set global T(p),
+                      wait both APrime stores, set global APrime(p)
+    otherwise: set dummy T/APrime(p)
+  drain final credits and local L0 events
+
+Consumer AIV lane s:
+  prime normalized K/Q pair 0/1 and join pair 0
+  load the first owned normalized/V/gate/beta chunk when present
+  initialize state; publish local K/Vb/Kbg/QExp; upload initial H
+  for c=0..maxChunks-1:
+    for a valid c: wait VNew, compute VNew/VNewG
+    at even c: join the next normalized pair and issue owned c+2/c+3 loads
+    for a valid c: wait D, update/upload H, publish owned c+2 operands,
+                   wait O and store this AIV's output half
+  an empty chain writes initial/zero state; drain exports and write final state
+
+Consumer AIC:
+  prime T/APrime pair 0/1 and local L0 events
+  for c=0..maxChunks-1:
+    at even c: join T(pair(c)) and issue valid even/odd GM-to-L1 loads
+    for a valid c:
+      wait local operands and T readiness; queue U/W
+      at even c: join APrime and issue its pair loads
+      W@H/VNew -> QExp@H/D -> APrime@VNew -> O
+      set per-slot T/APrime releases after their last L0 reads
+  drain final slot releases and local L0 events
+```

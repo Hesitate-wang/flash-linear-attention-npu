@@ -53,6 +53,18 @@ __aicore__ inline void LoadEvenOdd(__ubuf__ bfloat16_t *src, RegTensor<float> &e
     Cast<float, bfloat16_t, kCastB162B32Hi>(odd, raw, m16);
 }
 
+// Read one logical row of the padded 32x128 NZ representation. The bank pad
+// uses the same stride as StoreNzEvenOdd and is not part of the logical row.
+__aicore__ inline void LoadNz32EvenOdd(__ubuf__ bfloat16_t *nz, uint32_t row, RegTensor<float> &even,
+                                       RegTensor<float> &odd, MaskReg &m16, MaskReg &m128)
+{
+    RegTensor<bfloat16_t> raw;
+    LoadAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(raw, nz + row * 16,
+                                                         static_cast<uint32_t>(kNzBlkStride), m128);
+    Cast<float, bfloat16_t, kCastB162B32>(even, raw, m16);
+    Cast<float, bfloat16_t, kCastB162B32Hi>(odd, raw, m16);
+}
+
 __aicore__ inline void LoadCastBf16(__ubuf__ bfloat16_t *src, RegTensor<float> &dst, MaskReg &mask)
 {
     RegTensor<bfloat16_t> xB16;
@@ -207,6 +219,30 @@ __aicore__ inline void L2NormQAndQexpVF(LocalTensor<bfloat16_t> &q, LocalTensor<
         StoreNzEvenOdd(qeAddr, static_cast<uint32_t>(i) * 2 + 1, e1, o1, m16, m128);                                  \
     }
         GDN32_L2_ROWS(qAddr, qNzAddr)
+#undef GDN32_L2_TAIL
+    }
+}
+
+// Producer-only normalization shared by K and Q. Consumer derives Kbg/QExp
+// from the exchanged normalized tiles, so no derived operand is computed here.
+__aicore__ inline void L2NormNzVF(LocalTensor<bfloat16_t> &x, LocalTensor<bfloat16_t> &xNz)
+{
+    constexpr uint32_t kRow = 2 * kVl;
+    constexpr uint32_t kPair = 2 * kRow;
+    __ubuf__ bfloat16_t *xAddr = (__ubuf__ bfloat16_t *)x.GetPhyAddr();
+    __ubuf__ bfloat16_t *nzAddr = (__ubuf__ bfloat16_t *)xNz.GetPhyAddr();
+    const uint16_t nEven = static_cast<uint16_t>(kBt >> 1);
+    __VEC_SCOPE__
+    {
+        MaskReg pregAll = CreateMask<float, MaskPattern::ALL>();
+        MaskReg pregMerge = CreateMask<float, MaskPattern::VL1>();
+        MaskReg m16 = CreateMask<uint16_t, MaskPattern::ALL>();
+        uint32_t n128 = 128;
+        MaskReg m128 = UpdateMask<bfloat16_t>(n128);
+        RegTensor<float> one;
+        Duplicate(one, 1.0f, pregMerge);
+#define GDN32_L2_TAIL
+        GDN32_L2_ROWS(xAddr, nzAddr)
 #undef GDN32_L2_TAIL
     }
 }
@@ -463,6 +499,40 @@ __aicore__ inline void ScaleRowsVF(LocalTensor<bfloat16_t> &x, LocalTensor<float
             Mul(b1, b1, s1, pregAll);
             StoreNzEvenOdd(nz, static_cast<uint32_t>(p) * 2, a0, b0, m16, m128);
             StoreNzEvenOdd(nz, static_cast<uint32_t>(p) * 2 + 1, a1, b1, m16, m128);
+        }
+    }
+}
+
+// Consumer scaling of an exchanged normalized NZ tile. QExp uses only eg;
+// negative Kbg additionally multiplies beta. Both share the padded-NZ access.
+template <bool kWithBeta, bool kNegate>
+__aicore__ inline void ScaleNz32VF(LocalTensor<bfloat16_t> &src, LocalTensor<bfloat16_t> &dst,
+                                   LocalTensor<float> &eg, LocalTensor<float> &beta)
+{
+    __ubuf__ bfloat16_t *srcAddr = (__ubuf__ bfloat16_t *)src.GetPhyAddr();
+    __ubuf__ bfloat16_t *dstAddr = (__ubuf__ bfloat16_t *)dst.GetPhyAddr();
+    __ubuf__ float *eAddr = (__ubuf__ float *)eg.GetPhyAddr();
+    __ubuf__ float *bAddr = (__ubuf__ float *)beta.GetPhyAddr();
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        MaskReg m16 = CreateMask<uint16_t, MaskPattern::ALL>();
+        uint32_t n128 = 128;
+        MaskReg m128 = UpdateMask<bfloat16_t>(n128);
+        RegTensor<float> even, odd, scale, be;
+        for (uint16_t row = 0; row < static_cast<uint16_t>(kBt); ++row) {
+            LoadNz32EvenOdd(srcAddr, row, even, odd, m16, m128);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, eAddr + row);
+            if constexpr (kWithBeta) {
+                LoadAlign<float, LoadDist::DIST_BRC_B32>(be, bAddr + row);
+                Mul(scale, scale, be, all);
+            }
+            if constexpr (kNegate) {
+                Muls(scale, scale, -1.0f, all);
+            }
+            Mul(even, even, scale, all);
+            Mul(odd, odd, scale, all);
+            StoreNzEvenOdd(dstAddr, row, even, odd, m16, m128);
         }
     }
 }

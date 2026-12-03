@@ -44,6 +44,15 @@ constexpr uint16_t kFlagD = 7;
 constexpr uint16_t kFlagOd = 8;
 constexpr uint16_t kFlagAttn = 10;
 
+// Adjacent-group pipeline channels. Mode-0 AIC and AIV counter domains are
+// independent, so their numeric IDs need not be disjoint.
+constexpr uint16_t kPipeTFlags[2] = {7, 12};
+constexpr uint16_t kPipeAttnFlags[2] = {13, 14};
+constexpr uint16_t kPipeKFlags[2] = {10, 11};
+constexpr uint16_t kPipeQFlags[2] = {14, 15};
+constexpr uint16_t kPipeTPairDone = 2;
+constexpr uint16_t kPipeAttnPairDone = 4;
+
 constexpr uint32_t kUbState = 0;
 constexpr uint32_t kUbQ = 16 * 1024;
 constexpr uint32_t kUbK = 24 * 1024;
@@ -51,6 +60,7 @@ constexpr uint32_t kUbV = 32 * 1024;
 // 32-row NZ pitch is 8 * (32*32 B + 32 B pad) = 8448. 16-row pitch is 8 * 544 = 4352.
 // The pad is the vsstb bank fix; L1 copies skip it. Slots after vnz move with it.
 constexpr uint32_t kNz32Pitch = 8448;
+constexpr uint32_t kNz32Elems = kNz32Pitch / sizeof(bfloat16_t);
 constexpr uint32_t kNz16Pitch = 4352;
 constexpr uint32_t kUbQnz = 40 * 1024;
 constexpr uint32_t kUbKnz = kUbQnz + kNz32Pitch;
@@ -110,7 +120,8 @@ public:
     __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR initial,
                                 GM_ADDR cuSeqlens, GM_ADDR o, GM_ADDR finalState, GM_ADDR gCumsum, GM_ADDR aOut,
                                 GM_ADDR qHat, GM_ADDR kHat, GM_ADDR qRstd, GM_ADDR kRstd, GM_ADDR hOut,
-                                GM_ADDR betaEff, const ChunkGatedDeltaRuleFwd32TilingData &tilingData)
+                                GM_ADDR betaEff, GM_ADDR workspace,
+                                const ChunkGatedDeltaRuleFwd32TilingData &tilingData)
     {
         sub_ = GetSubBlockIdx();
         batchSize_ = tilingData.B;
@@ -124,6 +135,10 @@ public:
         stateVFirst_ = tilingData.stateVFirst;
         allowNegEigval_ = tilingData.allowNegEigval;
         seqNum_ = tilingData.seqNum & 0x0fffffffu;
+        pipeline_ = tilingData.pipeline != 0 ? 1U : 0U;
+        taskNum_ = tilingData.taskNum;
+        totalChunks_ = tilingData.totalChunks;
+        maxChunks_ = tilingData.maxChunks;
         uint32_t aicIdx = GetBlockIdx();
         if ASCEND_IS_AIV {
             const uint32_t subNum = GetSubBlockNum();
@@ -139,7 +154,9 @@ public:
         tailRows_ = seqLen_ % static_cast<uint32_t>(kBt);
         nChunk_ = tailRows_ == 0 ? seqLen_ / static_cast<uint32_t>(kBt)
                                  : seqLen_ / static_cast<uint32_t>(kBt) + 1;
-        hasWork_ = valueHeadNum_ != 0 && aicIdx < aicNum_;
+        hasWork_ = pipeline_ != 0 ? (aicIdx >> 1U) < taskNum_
+                                  : valueHeadNum_ != 0 && aicIdx < aicNum_;
+        isProducer_ = pipeline_ != 0 && (aicIdx & 1U) == 0U;
         blockIdx_ = aicIdx;
 
         qGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(q));
@@ -162,6 +179,26 @@ public:
         }
         if (seqNum_ != 0 && cuSeqlens != nullptr) {
             cuGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(cuSeqlens));
+        }
+        if (pipeline_ != 0 && hasWork_) {
+            const uint32_t chain = blockIdx_ >> 1U;
+            if (seqNum_ == 0) {
+                GetCurIdx(chain);
+                stateSlot_ = batchIdx_;
+            } else {
+                const uint32_t seq = chain / valueHeadNum_;
+                GetCurIdx(chain - seq * valueHeadNum_);
+                BindSequence(seq);
+            }
+            recordBase_ = hChunkBase_;
+            GM_ADDR user = GetUserWorkspace(workspace);
+            const uint64_t records = static_cast<uint64_t>(totalChunks_) * valueHeadNum_;
+            const uint64_t normalizedBytes = records * kNz32Pitch;
+            normQGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(user));
+            normKGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(user + normalizedBytes));
+            tGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(user + 2ULL * normalizedBytes));
+            attnGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(
+                user + 2ULL * normalizedBytes + records * kBt * kBt * sizeof(bfloat16_t)));
         }
         // The export bit rides in seqNum. A missing optional output is not a null
         // pointer, so the pointer alone cannot mean "do not write".
@@ -247,6 +284,10 @@ public:
 
     __aicore__ inline void Process()
     {
+        if (pipeline_ != 0) {
+            ProcessPipeline();
+            return;
+        }
         if ASCEND_IS_AIV {
             if (seqNum_ == 0) {
                 ProcessAiv();
@@ -329,6 +370,125 @@ private:
     __aicore__ inline uint32_t AivOf(uint32_t chunk) const
     {
         return chunk & 1U;
+    }
+
+    __aicore__ inline uint32_t GlobalPairs() const
+    {
+        return (maxChunks_ + 1U) >> 1U;
+    }
+
+    __aicore__ inline int64_t RecordElem(uint32_t chunk, uint32_t tileElems) const
+    {
+        const uint64_t globalChunk = static_cast<uint64_t>(recordBase_) + chunk;
+        const uint64_t record = globalChunk * valueHeadNum_ + headIdx_;
+        return static_cast<int64_t>(record * tileElems);
+    }
+
+    // Row-major GM matrix -> tight NZ L1. T/APrime have 32 columns (two panels).
+    __aicore__ inline void CopyGmNdToL1(LocalTensor<bfloat16_t> dst, GlobalTensor<bfloat16_t> src,
+                                        int64_t offset, uint32_t rows, uint32_t cols)
+    {
+        const uint32_t nFrac = cols / 16U;
+        const uint16_t srcGap = static_cast<uint16_t>(nFrac - 1U);
+        for (uint32_t fc = 0; fc < nFrac; ++fc) {
+            DataCopy(dst[fc * 16U * rows], src[offset + fc * 16U],
+                     DataCopyParams(static_cast<uint16_t>(rows), 1, srcGap, 0));
+        }
+    }
+
+    template <pipe_t Pipe>
+    __aicore__ inline void SetMode0(uint16_t id)
+    {
+        CrossCoreSetFlag<0x0, Pipe>(id);
+    }
+
+    template <pipe_t Pipe>
+    __aicore__ inline void WaitMode0(uint16_t id)
+    {
+        CrossCoreWaitFlag<0x0, Pipe>(id);
+    }
+
+    __aicore__ inline void SetPipeNormalized(uint32_t pair, bool isK)
+    {
+        SetMode0<PIPE_MTE3>(isK ? kPipeKFlags[pair & 1U] : kPipeQFlags[pair & 1U]);
+    }
+
+    __aicore__ inline void SetPipeT(uint32_t pair)
+    {
+        SetMode0<PIPE_MTE2>(kPipeTFlags[pair & 1U]);
+    }
+
+    __aicore__ inline void SetPipeAttn(uint32_t pair)
+    {
+        SetMode0<PIPE_FIX>(kPipeAttnFlags[pair & 1U]);
+    }
+
+    __aicore__ inline void WaitPipeNormalizedCredit(uint32_t pair, bool isK)
+    {
+        if (pair >= 2U) {
+            const uint32_t previous = pair - 2U;
+            WaitMode0<PIPE_MTE3>(isK ? kPipeKFlags[previous & 1U] : kPipeQFlags[previous & 1U]);
+        }
+    }
+
+    __aicore__ inline void WaitPipeTCredit(uint32_t pair)
+    {
+        if (pair >= 2U) {
+            WaitMode0<PIPE_MTE2>(kPipeTFlags[(pair - 2U) & 1U]);
+        }
+    }
+
+    __aicore__ inline void WaitPipeAttnCredit(uint32_t pair)
+    {
+        if (pair >= 2U) {
+            WaitMode0<PIPE_FIX>(kPipeAttnFlags[(pair - 2U) & 1U]);
+        }
+    }
+
+    __aicore__ inline void PrimePipeNormalized()
+    {
+        SetMode0<PIPE_MTE2>(kPipeKFlags[0]);
+        SetMode0<PIPE_MTE2>(kPipeQFlags[0]);
+        if (GlobalPairs() >= 2U) {
+            SetMode0<PIPE_MTE2>(kPipeKFlags[1]);
+            SetMode0<PIPE_MTE2>(kPipeQFlags[1]);
+        }
+    }
+
+    __aicore__ inline void JoinPipeNormalized(uint32_t pair, bool isK)
+    {
+        const uint16_t id = isK ? kPipeKFlags[pair & 1U] : kPipeQFlags[pair & 1U];
+        WaitMode0<PIPE_MTE2>(id);
+        if (pair + 2U < GlobalPairs()) {
+            SetMode0<PIPE_MTE2>(id);
+        }
+    }
+
+    __aicore__ inline void PrimePipeTA()
+    {
+        SetMode0<PIPE_MTE2>(kPipeTFlags[0]);
+        SetMode0<PIPE_MTE2>(kPipeAttnFlags[0]);
+        if (GlobalPairs() >= 2U) {
+            SetMode0<PIPE_MTE2>(kPipeTFlags[1]);
+            SetMode0<PIPE_MTE2>(kPipeAttnFlags[1]);
+        }
+    }
+
+    __aicore__ inline void JoinPipeT(uint32_t pair)
+    {
+        WaitMode0<PIPE_MTE2>(kPipeTFlags[pair & 1U]);
+        if (pair + 2U < GlobalPairs()) {
+            SetMode0<PIPE_MTE2>(kPipeTFlags[pair & 1U]);
+        }
+    }
+
+    template <pipe_t Pipe>
+    __aicore__ inline void JoinPipeAttn(uint32_t pair)
+    {
+        WaitMode0<Pipe>(kPipeAttnFlags[pair & 1U]);
+        if (pair + 2U < GlobalPairs()) {
+            SetMode0<Pipe>(kPipeAttnFlags[pair & 1U]);
+        }
     }
 
     // BF16 initial is widened once. FP32 initial is copied into the recurrence
@@ -427,13 +587,17 @@ private:
             const int32_t nRow = kBt * kDim;
             DataCopy(ubQ_, qGm_[qToken * kDim], nRow);
             DataCopy(ubK_, kGm_[qToken * kDim], nRow);
-            DataCopy(ubV_, vGm_[vToken * kDim], nRow);
+            if (pipeline_ == 0) {
+                DataCopy(ubV_, vGm_[vToken * kDim], nRow);
+            }
             DataCopy(ubG_, gGm_[vToken], kBt);
             DataCopy(ubBeta_, betaGm_[vToken], kBt);
         } else {
             Duplicate(ubQ_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
             Duplicate(ubK_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
-            Duplicate(ubV_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
+            if (pipeline_ == 0) {
+                Duplicate(ubV_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
+            }
             Duplicate(ubG_, 0.f, static_cast<uint32_t>(kBt));
             Duplicate(ubBeta_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt));
             SetFlag<HardEvent::V_MTE2>(0);
@@ -441,7 +605,9 @@ private:
             const uint32_t nRow = rows * static_cast<uint32_t>(kDim);
             CopyGmToUb(ubQ_, qGm_, qToken * kDim, nRow);
             CopyGmToUb(ubK_, kGm_, qToken * kDim, nRow);
-            CopyGmToUb(ubV_, vGm_, vToken * kDim, nRow);
+            if (pipeline_ == 0) {
+                CopyGmToUb(ubV_, vGm_, vToken * kDim, nRow);
+            }
             CopyGmToUb(ubG_, gGm_, vToken, rows);
             CopyGmToUb(ubBeta_, betaGm_, vToken, rows);
         }
@@ -478,7 +644,9 @@ private:
         if (rows != static_cast<uint32_t>(kBt)) {
             Duplicate(ubQ_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
             Duplicate(ubK_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
-            Duplicate(ubV_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
+            if (pipeline_ == 0) {
+                Duplicate(ubV_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
+            }
             Duplicate(ubG_, 0.f, static_cast<uint32_t>(kBt));
             Duplicate(ubBeta_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt));
             SetFlag<HardEvent::V_MTE2>(0);
@@ -487,9 +655,36 @@ private:
         const uint32_t nRow = rows * static_cast<uint32_t>(kDim);
         CopyGmToUbRelaxed(ubQ_, qGm_, qToken * kDim, nRow);
         CopyGmToUbRelaxed(ubK_, kGm_, qToken * kDim, nRow);
-        CopyGmToUbRelaxed(ubV_, vGm_, vToken * kDim, nRow);
+        if (pipeline_ == 0) {
+            CopyGmToUbRelaxed(ubV_, vGm_, vToken * kDim, nRow);
+        }
         CopyGmToUbRelaxed(ubG_, gGm_, vToken, rows);
         CopyGmToUbRelaxed(ubBeta_, betaGm_, vToken, rows);
+        SetFlag<HardEvent::MTE2_V>(0);
+    }
+
+    // Consumer input: normalized K/Q come from unique padded-NZ GM records;
+    // only V and gate/beta still come from the public inputs.
+    __aicore__ inline void PreparePipelineConsumerLoad(uint32_t chunk)
+    {
+        if (inputNzArmed_ != 0) {
+            WaitFlag<HardEvent::MTE3_MTE2>(1);
+            inputNzArmed_ = 0;
+        }
+        const int64_t vToken = vTokenBase_ + static_cast<int64_t>(chunk) * kBt;
+        const uint32_t rows = ChunkRows(chunk);
+        if (rows != static_cast<uint32_t>(kBt)) {
+            Duplicate(ubV_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
+            Duplicate(ubG_, 0.f, static_cast<uint32_t>(kBt));
+            Duplicate(ubBeta_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt));
+            SetFlag<HardEvent::V_MTE2>(0);
+            WaitFlag<HardEvent::V_MTE2>(0);
+        }
+        CopyGmToUbRelaxed(ubV_, vGm_, vToken * kDim, rows * static_cast<uint32_t>(kDim));
+        CopyGmToUbRelaxed(ubG_, gGm_, vToken, rows);
+        CopyGmToUbRelaxed(ubBeta_, betaGm_, vToken, rows);
+        DataCopy(ubKnz_, normKGm_[RecordElem(chunk, kNz32Elems)], kNz32Elems);
+        DataCopy(ubQnz_, normQGm_[RecordElem(chunk, kNz32Elems)], kNz32Elems);
         SetFlag<HardEvent::MTE2_V>(0);
     }
 
@@ -550,6 +745,10 @@ private:
             BetaSigmoidVF<false>(ubBeta_, ubBe_);
         }
         RunCumsum(ubG_, ubEg_);
+        if (pipeline_ != 0 && outL2_ == 0) {
+            L2NormNzVF(ubK_, ubKnz_);
+            return;
+        }
         if constexpr (kFastInfer) {
             L2NormKAndKbgVF(ubK_, ubKnz_, ubKbg_, ubBe_, ubEg_);
         } else if (outL2_ != 0 && KeyOwner()) {
@@ -559,13 +758,32 @@ private:
         }
     }
 
-    __aicore__ inline void PublishKFlag(uint32_t chunk)
+    __aicore__ inline void PublishPipelineProducerNorm(LocalTensor<bfloat16_t> &nz,
+                                                        LocalTensor<bfloat16_t> l1,
+                                                        GlobalTensor<bfloat16_t> &gm,
+                                                        uint32_t chunk, bool isK)
     {
-        const uint32_t slot = chunk & 1U;
+        const uint32_t pair = chunk >> 1U;
         SetFlag<HardEvent::V_MTE3>(0);
         WaitFlag<HardEvent::V_MTE3>(0);
-        CopyPaddedNz32ToL1(l1K_[slot], ubKnz_);
-        CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagQk);
+        CopyPaddedNz32ToL1(l1, nz);
+        CrossCoreSetFlag<0x4, PIPE_MTE3>(isK ? kFlagQk : kFlagQ);
+        DataCopy(gm[RecordElem(chunk, kNz32Elems)], nz, kNz32Elems);
+        WaitPipeNormalizedCredit(pair, isK);
+        SetPipeNormalized(pair, isK);
+    }
+
+    __aicore__ inline void PublishKFlag(uint32_t chunk)
+    {
+        if (pipeline_ != 0) {
+            PublishPipelineProducerNorm(ubKnz_, l1K_[chunk & 1U], normKGm_, chunk, true);
+        } else {
+            const uint32_t slot = chunk & 1U;
+            SetFlag<HardEvent::V_MTE3>(0);
+            WaitFlag<HardEvent::V_MTE3>(0);
+            CopyPaddedNz32ToL1(l1K_[slot], ubKnz_);
+            CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagQk);
+        }
         if constexpr (!kFastInfer) {
             if (outL2_ != 0 && KeyOwner()) {
                 StoreHat(kHatGm_, kRstdGm_, ubK_, kRstdUb_, chunk);
@@ -596,6 +814,10 @@ private:
     // so the L1 copies are PublishQFlag, after ApplyD.
     __aicore__ inline void PublishQ()
     {
+        if (pipeline_ != 0 && outL2_ == 0) {
+            L2NormNzVF(ubQ_, ubQnz_);
+            return;
+        }
         if constexpr (kFastInfer) {
             L2NormQAndQexpVF(ubQ_, ubQnz_, ubQexp_, ubEg_);
         } else if (outL2_ != 0 && KeyOwner()) {
@@ -603,19 +825,25 @@ private:
         } else {
             L2NormQAndQexpVF(ubQ_, ubQnz_, ubQexp_, ubEg_);
         }
-        ScaleRowsVF(ubV_, ubBe_, reinterpret_cast<__ubuf__ bfloat16_t *>(ubVnz_.GetPhyAddr()));
+        if (pipeline_ == 0) {
+            ScaleRowsVF(ubV_, ubBe_, reinterpret_cast<__ubuf__ bfloat16_t *>(ubVnz_.GetPhyAddr()));
+        }
     }
 
     __aicore__ inline void PublishQFlag(uint32_t chunk)
     {
-        const uint32_t slot = chunk & 1U;
-        SetFlag<HardEvent::V_MTE3>(0);
-        WaitFlag<HardEvent::V_MTE3>(0);
-        CopyPaddedNz32ToL1(l1Q_[slot], ubQnz_);
-        CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagQ);
-        CopyPaddedNz32ToL1(l1Vb_[slot], ubVnz_);
-        CopyPaddedNz32ToL1(l1Kbg_[slot], ubKbg_);
-        CopyPaddedNz32ToL1(l1Qexp_[slot], ubQexp_);
+        if (pipeline_ != 0) {
+            PublishPipelineProducerNorm(ubQnz_, l1Q_[chunk & 1U], normQGm_, chunk, false);
+        } else {
+            const uint32_t slot = chunk & 1U;
+            SetFlag<HardEvent::V_MTE3>(0);
+            WaitFlag<HardEvent::V_MTE3>(0);
+            CopyPaddedNz32ToL1(l1Q_[slot], ubQnz_);
+            CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagQ);
+            CopyPaddedNz32ToL1(l1Vb_[slot], ubVnz_);
+            CopyPaddedNz32ToL1(l1Kbg_[slot], ubKbg_);
+            CopyPaddedNz32ToL1(l1Qexp_[slot], ubQexp_);
+        }
         if constexpr (!kFastInfer) {
             if (outL2_ != 0 && KeyOwner()) {
                 StoreHat(qHatGm_, qRstdGm_, ubQ_, qRstdUb_, chunk);
@@ -636,6 +864,43 @@ private:
         PublishQFlag(chunk);
     }
 
+    __aicore__ inline void PublishPipelineConsumerStaged(uint32_t chunk)
+    {
+        const uint32_t slot = chunk & 1U;
+        WaitFlag<HardEvent::MTE2_V>(0);
+        if (nzArmed_ != 0) {
+            WaitFlag<HardEvent::MTE3_V>(3);
+            nzArmed_ = 0;
+        }
+        if (allowNegEigval_ != 0) {
+            BetaSigmoidVF<true>(ubBeta_, ubBe_);
+        } else {
+            BetaSigmoidVF<false>(ubBeta_, ubBe_);
+        }
+        RunCumsum(ubG_, ubEg_);
+
+        ScaleNz32VF<true, true>(ubKnz_, ubKbg_, ubEg_, ubBe_);
+        SetFlag<HardEvent::V_MTE3>(0);
+        WaitFlag<HardEvent::V_MTE3>(0);
+        CopyPaddedNz32ToL1(l1K_[slot], ubKnz_);
+        CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagQk);
+
+        ScaleNz32VF<false, false>(ubQnz_, ubQexp_, ubEg_, ubEg_);
+        ScaleRowsVF(ubV_, ubBe_, reinterpret_cast<__ubuf__ bfloat16_t *>(ubVnz_.GetPhyAddr()));
+        SetFlag<HardEvent::V_MTE3>(0);
+        WaitFlag<HardEvent::V_MTE3>(0);
+        CopyPaddedNz32ToL1(l1Q_[slot], ubQnz_);
+        CopyPaddedNz32ToL1(l1Vb_[slot], ubVnz_);
+        CopyPaddedNz32ToL1(l1Kbg_[slot], ubKbg_);
+        CopyPaddedNz32ToL1(l1Qexp_[slot], ubQexp_);
+        // One publication covers every operand consumed by this Consumer chunk.
+        CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagQ);
+        SetFlag<HardEvent::MTE3_V>(3);
+        nzArmed_ = 1;
+        SetFlag<HardEvent::MTE3_MTE2>(1);
+        inputNzArmed_ = 1;
+    }
+
     // L and the inverse stay in UB, then A goes to L1. The caller waits
     // kFlagAttn before AttnL1. A is 2KB; the cube starts A@v on kFlagInv.
     // egUseDiff_ is already visible: the prologue drains once, and every later
@@ -653,8 +918,13 @@ private:
         const uint32_t slot = chunk & 1U;
         SetFlag<HardEvent::V_MTE3>(0);
         WaitFlag<HardEvent::V_MTE3>(0);
-        CopyNdToL1(l1A_[slot], ubAbf_, kBt, kBt);
-        CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagInv);
+        if (pipeline_ != 0) {
+            DataCopy(tGm_[RecordElem(chunk, kBt * kBt)], ubAbf_, kBt * kBt);
+            CrossCoreSetFlag<0x2, PIPE_MTE3>(kPipeTPairDone);
+        } else {
+            CopyNdToL1(l1A_[slot], ubAbf_, kBt, kBt);
+            CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagInv);
+        }
         if constexpr (!kFastInfer) {
             if (outGA_ != 0) {
                 const uint32_t rows = ChunkRows(chunk);
@@ -672,7 +942,12 @@ private:
         GateAttnVF<2>(ubEg_, ubBe_, ubKkt_, ubQk_, ubL_, ubAttn_, egUseDiff_);
         SetFlag<HardEvent::V_MTE3>(0);
         WaitFlag<HardEvent::V_MTE3>(0);
-        CopyNdToL1(l1Attn_[slot], ubAttn_, kBt, kBt);
+        if (pipeline_ != 0) {
+            DataCopy(attnGm_[RecordElem(chunk, kBt * kBt)], ubAttn_, kBt * kBt);
+            CrossCoreSetFlag<0x2, PIPE_MTE3>(kPipeAttnPairDone);
+        } else {
+            CopyNdToL1(l1Attn_[slot], ubAttn_, kBt, kBt);
+        }
     }
 
     __aicore__ inline void CopyStatePanels(uint32_t fc0, uint32_t nFc)
@@ -936,6 +1211,9 @@ private:
         LoadL1ToL0AB(l1A_[slot], l1Kbg_[slot], l0A_[1], l0B_[1], kBt, kDim, kBt, false, true);
         SetFlag<HardEvent::MTE1_M>(1);
         WaitFlag<HardEvent::MTE1_M>(1);
+        if (pipeline_ != 0) {
+            SetFlag<HardEvent::MTE1_MTE2>(slot);
+        }
         WaitFlag<HardEvent::FIX_M>(1);
         MmadL0ToL0C(l0A_[1], l0B_[1], l0C1_, kBt, kDim, kBt, true);
         SetFlag<HardEvent::M_MTE1>(1);
@@ -1094,6 +1372,9 @@ private:
         LoadL1ToL0AB(l1Attn_[slot], l1Vn_, l0A_[1], l0B_[1], kBt, kDim, kBt, false, true);
         SetFlag<HardEvent::MTE1_M>(1);
         WaitFlag<HardEvent::MTE1_M>(1);
+        if (pipeline_ != 0) {
+            SetFlag<HardEvent::MTE1_MTE2>(2U + slot);
+        }
         MmadL0ToL0C(l0A_[1], l0B_[1], l0C0_, kBt, kDim, kBt, false);
         SetFlag<HardEvent::M_MTE1>(1);
         WaitFlag<HardEvent::FIX_M>(0);
@@ -1630,8 +1911,327 @@ private:
         WaitFlag<HardEvent::FIX_M>(1);
     }
 
+    __aicore__ inline void CompletePipelineNormalized(uint32_t first)
+    {
+        uint32_t nextPair = 0;
+        if (first < nChunk_) {
+            const uint32_t last = first + ((nChunk_ - 1U - first) >> 1U) * 2U;
+            nextPair = (last >> 1U) + 1U;
+        }
+        const uint32_t pairs = GlobalPairs();
+        for (uint32_t pair = nextPair; pair < pairs; ++pair) {
+            WaitPipeNormalizedCredit(pair, true);
+            SetPipeNormalized(pair, true);
+            WaitPipeNormalizedCredit(pair, false);
+            SetPipeNormalized(pair, false);
+        }
+        if (pairs >= 2U) {
+            WaitMode0<PIPE_MTE3>(kPipeKFlags[(pairs - 2U) & 1U]);
+            WaitMode0<PIPE_MTE3>(kPipeQFlags[(pairs - 2U) & 1U]);
+        }
+        if (pairs >= 1U) {
+            WaitMode0<PIPE_MTE3>(kPipeKFlags[(pairs - 1U) & 1U]);
+            WaitMode0<PIPE_MTE3>(kPipeQFlags[(pairs - 1U) & 1U]);
+        }
+    }
+
+    __aicore__ inline void RunPipelineProducerAiv()
+    {
+        GenAuxMatrixVF(ubSh_, ubEye_);
+        const uint32_t first = sub_;
+        if (first < nChunk_) {
+            if (seqNum_ == 0) {
+                PrepareLoad(first);
+            } else {
+                PrepareLoadVar(first);
+            }
+            PublishStaged(first);
+            for (uint32_t chunk = first; chunk < nChunk_; chunk += 2U) {
+                const uint32_t next = chunk + 2U;
+                if (next < nChunk_) {
+                    if (seqNum_ == 0) {
+                        PrepareLoad(next);
+                    } else {
+                        PrepareLoadVar(next);
+                    }
+                }
+                CrossCoreWaitFlag<0x4, PIPE_V>(kFlagKkt);
+                egUseDiff_ = EgUseDiff(ubEg_);
+                InverseL1(chunk);
+                CrossCoreWaitFlag<0x4, PIPE_V>(kFlagAttn);
+                AttnL1(chunk);
+                if (next < nChunk_) {
+                    PublishStaged(next);
+                }
+            }
+        }
+        if (sub_ == 1U && (nChunk_ & 1U) != 0U) {
+            CrossCoreSetFlag<0x2, PIPE_MTE3>(kPipeTPairDone);
+            CrossCoreSetFlag<0x2, PIPE_MTE3>(kPipeAttnPairDone);
+        }
+        if (nzArmed_ != 0) {
+            WaitFlag<HardEvent::MTE3_V>(3);
+            nzArmed_ = 0;
+        }
+        CompletePipelineNormalized(first);
+        if constexpr (!kFastInfer) {
+            DrainExport();
+        }
+    }
+
+    __aicore__ inline void RunPipelineProducerAic()
+    {
+        SetFlag<HardEvent::M_MTE1>(0);
+        SetFlag<HardEvent::M_MTE1>(1);
+        SetFlag<HardEvent::FIX_M>(0);
+        SetFlag<HardEvent::FIX_M>(1);
+        const uint32_t pairs = GlobalPairs();
+        const uint32_t localPairs = (nChunk_ + 1U) >> 1U;
+        for (uint32_t pair = 0; pair < pairs; ++pair) {
+            WaitPipeTCredit(pair);
+            WaitPipeAttnCredit(pair);
+            for (uint32_t lane = 0; lane < 2U; ++lane) {
+                const uint32_t chunk = 2U * pair + lane;
+                if (chunk < nChunk_) {
+                    Kkt(chunk, static_cast<uint8_t>(lane));
+                }
+            }
+            for (uint32_t lane = 0; lane < 2U; ++lane) {
+                const uint32_t chunk = 2U * pair + lane;
+                if (chunk < nChunk_) {
+                    Qk(chunk, static_cast<uint8_t>(lane));
+                }
+            }
+            if (pair < localPairs) {
+                CrossCoreWaitFlag<0x2, PIPE_MTE2>(kPipeTPairDone);
+            }
+            SetPipeT(pair);
+            if (pair < localPairs) {
+                // Also releases owner KKT/QK UB before the next pair's FIX.
+                CrossCoreWaitFlag<0x2, PIPE_FIX>(kPipeAttnPairDone);
+            }
+            SetPipeAttn(pair);
+        }
+        if (pairs >= 2U) {
+            WaitMode0<PIPE_MTE2>(kPipeTFlags[(pairs - 2U) & 1U]);
+            WaitMode0<PIPE_FIX>(kPipeAttnFlags[(pairs - 2U) & 1U]);
+        }
+        if (pairs >= 1U) {
+            WaitMode0<PIPE_MTE2>(kPipeTFlags[(pairs - 1U) & 1U]);
+            WaitMode0<PIPE_FIX>(kPipeAttnFlags[(pairs - 1U) & 1U]);
+        }
+        WaitFlag<HardEvent::M_MTE1>(0);
+        WaitFlag<HardEvent::M_MTE1>(1);
+        WaitFlag<HardEvent::FIX_M>(0);
+        WaitFlag<HardEvent::FIX_M>(1);
+    }
+
+    __aicore__ inline void LoadPipelineMatrix(uint32_t pair, bool isT)
+    {
+        const uint32_t even = 2U * pair;
+        const uint32_t eventBase = isT ? 0U : 2U;
+        for (uint32_t lane = 0; lane < 2U; ++lane) {
+            const uint32_t chunk = even + lane;
+            if (chunk < nChunk_ && chunk >= 2U) {
+                WaitFlag<HardEvent::MTE1_MTE2>(eventBase + lane);
+            }
+        }
+        if (isT) {
+            JoinPipeT(pair);
+        } else {
+            JoinPipeAttn<PIPE_MTE2>(pair);
+        }
+        for (uint32_t lane = 0; lane < 2U; ++lane) {
+            const uint32_t chunk = even + lane;
+            if (chunk < nChunk_) {
+                LocalTensor<bfloat16_t> dst = isT ? l1A_[lane] : l1Attn_[lane];
+                GlobalTensor<bfloat16_t> &src = isT ? tGm_ : attnGm_;
+                CopyGmNdToL1(dst, src, RecordElem(chunk, kBt * kBt), kBt, kBt);
+                SetFlag<HardEvent::MTE2_MTE1>(eventBase + lane);
+            }
+        }
+    }
+
+    __aicore__ inline void DrainPipelineMatrixReleases()
+    {
+        if (nChunk_ >= 1U) {
+            WaitFlag<HardEvent::MTE1_MTE2>(0);
+            WaitFlag<HardEvent::MTE1_MTE2>(2);
+        }
+        if (nChunk_ >= 2U) {
+            WaitFlag<HardEvent::MTE1_MTE2>(1);
+            WaitFlag<HardEvent::MTE1_MTE2>(3);
+        }
+    }
+
+    __aicore__ inline void RunPipelineConsumerAic()
+    {
+        SetFlag<HardEvent::M_MTE1>(0);
+        SetFlag<HardEvent::M_MTE1>(1);
+        SetFlag<HardEvent::FIX_M>(0);
+        SetFlag<HardEvent::FIX_M>(1);
+        PrimePipeTA();
+        for (uint32_t chunk = 0; chunk < maxChunks_; ++chunk) {
+            if ((chunk & 1U) == 0U) {
+                const uint32_t pair = chunk >> 1U;
+                if (chunk < nChunk_) {
+                    LoadPipelineMatrix(pair, true);
+                } else {
+                    JoinPipeT(pair);
+                    JoinPipeAttn<PIPE_FIX>(pair);
+                }
+            }
+            if (chunk >= nChunk_) {
+                continue;
+            }
+            const uint32_t slot = AivOf(chunk);
+            CrossCoreWaitFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(kFlagQ + slot * kAiv1));
+            WaitFlag<HardEvent::MTE2_MTE1>(slot);
+            MatmulAvAndKbgLoadW(slot);
+            if ((chunk & 1U) == 0U) {
+                // Queue U/W before joining APrime so its loads overlap H work.
+                LoadPipelineMatrix(chunk >> 1U, false);
+            }
+
+            WaitHForWH(true);
+            MatmulWHCols0To63();
+            WaitHForWH(false);
+            WaitFlag<HardEvent::M_MTE1>(1);
+            MatmulWHCols64To127WriteVnew();
+
+            ReloadHAndQexp(slot);
+            SetFlag<HardEvent::MTE1_M>(0);
+            CrossCoreWaitFlag<0x4, PIPE_MTE1>(kFlagV);
+            CrossCoreWaitFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(kFlagV + kAiv1));
+            CrossCoreWaitFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(kFlagQk + slot * kAiv1));
+            WaitFlag<HardEvent::MTE1_M>(0);
+            MatmulQexpHAndD(slot);
+
+            WaitFlag<HardEvent::MTE2_MTE1>(2U + slot);
+            MatmulAttnVnew(slot);
+            if (chunk > 0U) {
+                CrossCoreWaitFlag<0x4, PIPE_FIX>(kFlagOd);
+                CrossCoreWaitFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagOd + kAiv1));
+            }
+            FixpipeScaledO();
+        }
+        if (nChunk_ > 0U) {
+            CrossCoreWaitFlag<0x4, PIPE_FIX>(kFlagOd);
+            CrossCoreWaitFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagOd + kAiv1));
+        }
+        DrainPipelineMatrixReleases();
+        WaitFlag<HardEvent::M_MTE1>(0);
+        WaitFlag<HardEvent::M_MTE1>(1);
+        WaitFlag<HardEvent::FIX_M>(0);
+        WaitFlag<HardEvent::FIX_M>(1);
+    }
+
+    __aicore__ inline void RunPipelineConsumerAiv()
+    {
+        GenAuxMatrixVF(ubSh_, ubEye_);
+        PrimePipeNormalized();
+        JoinPipeNormalized(0, true);
+        JoinPipeNormalized(0, false);
+        if (sub_ < nChunk_) {
+            PreparePipelineConsumerLoad(sub_);
+        }
+        if (nChunk_ == 0U) {
+            const int64_t elem = StateElem();
+            FillEmptyUbD();
+            FinishEmptyStore();
+            EmitPreparedState(elem);
+        } else {
+            if (seqNum_ == 0) {
+                InitState();
+            } else {
+                InitStateSeq();
+            }
+            if (sub_ < nChunk_) {
+                PublishPipelineConsumerStaged(sub_);
+            }
+            UploadH();
+        }
+        for (uint32_t chunk = 0; chunk < maxChunks_; ++chunk) {
+            const bool valid = chunk < nChunk_;
+            const bool owner = AivOf(chunk) == sub_;
+            float decay = 0.f;
+            if (valid) {
+                if constexpr (!kFastInfer) {
+                    StoreH(chunk);
+                }
+                if (!owner) {
+                    if (seqNum_ == 0) {
+                        LoadGate(chunk);
+                    } else {
+                        LoadGateVar(chunk);
+                    }
+                }
+                LocalTensor<float> egNow = owner ? ubEg_ : ubEg2_;
+                CrossCoreWaitFlag<0x4, PIPE_V>(kFlagP);
+                bool useDiff = false;
+                decay = DecayOf(egNow, useDiff);
+                EmitV(egNow, useDiff);
+            }
+            if ((chunk & 1U) == 0U) {
+                const uint32_t nextPair = (chunk >> 1U) + 1U;
+                if (nextPair < GlobalPairs()) {
+                    JoinPipeNormalized(nextPair, true);
+                    JoinPipeNormalized(nextPair, false);
+                    if (sub_ == 0U && chunk + 2U < nChunk_) {
+                        PreparePipelineConsumerLoad(chunk + 2U);
+                    }
+                    if (sub_ == 1U && chunk + 3U < nChunk_) {
+                        PreparePipelineConsumerLoad(chunk + 3U);
+                    }
+                }
+            }
+            if (valid) {
+                CrossCoreWaitFlag<0x4, PIPE_V>(kFlagD);
+                ApplyD(decay, chunk + 1U < nChunk_);
+                if (owner && chunk + 2U < nChunk_) {
+                    PublishPipelineConsumerStaged(chunk + 2U);
+                }
+                CrossCoreWaitFlag<0x4, PIPE_MTE3>(kFlagO);
+                StoreO(chunk);
+            }
+        }
+        if (inputNzArmed_ != 0) {
+            WaitFlag<HardEvent::MTE3_MTE2>(1);
+            inputNzArmed_ = 0;
+        }
+        if (nChunk_ > 0U) {
+            StoreState(StateElem());
+        }
+        if constexpr (!kFastInfer) {
+            DrainExport();
+        }
+    }
+
+    __aicore__ inline void ProcessPipeline()
+    {
+        if (!hasWork_) {
+            return;
+        }
+        if (isProducer_) {
+            if ASCEND_IS_AIV {
+                RunPipelineProducerAiv();
+            }
+            if ASCEND_IS_AIC {
+                RunPipelineProducerAic();
+            }
+        } else {
+            if ASCEND_IS_AIV {
+                RunPipelineConsumerAiv();
+            }
+            if ASCEND_IS_AIC {
+                RunPipelineConsumerAic();
+            }
+        }
+    }
+
     OnChipBuffer buf;
     GlobalTensor<bfloat16_t> qGm_, kGm_, vGm_, betaGm_, oGm_, stateGm_, initGm_;
+    GlobalTensor<bfloat16_t> normQGm_, normKGm_, tGm_, attnGm_;
     GlobalTensor<bfloat16_t> qHatGm_, kHatGm_;
     GlobalTensor<float> qRstdGm_, kRstdGm_, gCumsumGm_, betaEffGm_;
     GlobalTensor<bfloat16_t> aGm_, hGm_;
@@ -1709,6 +2309,13 @@ private:
     uint32_t stateVFirst_ = 0;
     uint32_t allowNegEigval_ = 0;
     uint32_t nzArmed_ = 0;
+    uint32_t inputNzArmed_ = 0;
+    uint32_t pipeline_ = 0;
+    uint32_t taskNum_ = 0;
+    uint32_t totalChunks_ = 0;
+    uint32_t maxChunks_ = 0;
+    uint32_t recordBase_ = 0;
+    bool isProducer_ = false;
     float scale_ = 0.f;
     bool hasWork_ = false;
 };

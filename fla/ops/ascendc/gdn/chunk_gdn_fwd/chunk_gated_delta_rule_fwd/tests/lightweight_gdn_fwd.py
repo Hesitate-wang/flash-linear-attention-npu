@@ -59,6 +59,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-initial-state", action="store_true")
     parser.add_argument("--no-final-state", action="store_true")
     parser.add_argument("--initial-dtype", choices=tuple(DTYPES), default="fp32")
+    parser.add_argument("--export-intermediates", action="store_true",
+                        help="chunk32: allocate and write all recompute/H intermediates; compare only o/final_state")
     parser.add_argument("--diff-thd", type=float, default=1e-3,
                         help="Mixed absolute/relative error threshold")
     parser.add_argument("--pct-thd", type=float, default=1e-4,
@@ -113,6 +115,8 @@ def parse_args() -> argparse.Namespace:
             parser.error("chunk_size=32 requires use_exp2=false")
         if args.dump_aprime or args.dump_ol or args.dump_os or args.dump_scalars:
             parser.error("chunk64 debug dump modes are unavailable for chunk_size=32")
+    elif args.export_intermediates:
+        parser.error("--export-intermediates is only supported for chunk_size=32")
     return args
 
 
@@ -452,25 +456,16 @@ def run_one(base_args: argparse.Namespace, name: str) -> bool:
                 scale=config["scale"],
                 allow_neg_eigval=config["allow_neg_eigval"],
                 state_v_first=config["state_v_first"],
-                return_intermediate_states=False,
+                return_intermediate_states=config["export_intermediates"],
                 layout="BNSD",
             )
-            if config["chunk_size"] == 32:
-                from fla_npu.ops.ascendc import _aclnn_ctypes
-                return _aclnn_ctypes.npu_chunk_gated_delta_rule_fwd(
-                    npu_inputs["q"], npu_inputs["k"], npu_inputs["v"],
-                    npu_inputs["g"], npu_inputs["beta"],
-                    chunk_size=32, use_exp2=False,
-                    use_qk_l2norm_in_kernel=True,
-                    use_beta_sigmoid_in_kernel=True,
-                    disable_recompute=False, **common)
             return ascendc.chunk_gated_delta_rule_fwd(
                 npu_inputs["q"], npu_inputs["k"], npu_inputs["v"],
                 npu_inputs["g"], npu_inputs["beta"],
-                chunk_size=64, use_exp2=config["use_exp2"],
+                chunk_size=config["chunk_size"], use_exp2=config["use_exp2"],
                 use_qk_l2norm_in_kernel=True,
                 use_beta_sigmoid_in_kernel=config["beta_sigmoid"],
-                disable_recompute=False, **common)
+                disable_recompute=config["export_intermediates"], **common)
 
         for index in range(config["warmup"]):
             logger.info("warmup %d started", index)

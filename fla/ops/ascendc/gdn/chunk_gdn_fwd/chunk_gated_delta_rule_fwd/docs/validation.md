@@ -54,3 +54,53 @@ The development host is macOS without `ccec`, `ascendc++`, an Ascend toolkit or 
 - Fix design: APrime `LoadA` publishes MTE1_MTE2 IDs 2/3 by parity; each next-pair GM-to-L1 copy waits only for its matching slot release; the AIC tail drains the final one or two releases. The mode-0 GM readiness protocol is unchanged.
 - Build/static status: a single-operator build/install completed before the user took over all subsequent build and device execution. Its `libcust_opapi.so` MD5 matched the installed library; fresh kernel-object comparison was skipped because the expected build kernel directory was absent. The source was subsequently narrowed to per-slot waits, so a new build is required. `git diff --check` and issue-corpus coverage passed; generic static review reports pre-existing host DFX-MESSAGE findings outside this change.
 - Required regression: rebuild and install the current source, verify the installed artifact, repeat the identical bare case, then cover Hv=12, short odd/even chains and varlen tails. No post-fix device result is available; the user performs all further build and device execution.
+
+## 2026-12-03 upstream-main chunk32 low-parallelism rebuild
+
+### Reference and scope
+
+- Base: merge commit `a7f05eb4`, with all chunk32 implementation taken from `upstream/main` at `287b0d61`. The abandoned pre-merge stash is reference only and is not applied.
+- Reference role/version: chunk-dependent development V1 plus the chunk64 Producer/Consumer role and mode-0/mode-2/mode-4 synchronization structure. Current chunk32 fast/general templates, export bits, padded-NZ layout, safe gate handling and packed grid-stride mapping remain authoritative.
+- Target: dense `B*Hv<=AIC/2` and packed `sequenceCount*Hv<=AIC/2`; adjacent groups `2*i/2*i+1` form Producer/Consumer. Other shapes retain the upstream route. Public interfaces and CPU golden are unchanged.
+- Design: `docs/design.md` section 9. Exchange records use padded NZ Q/K (8448 bytes each) plus ND T/APrime (2048 bytes each), 20992 bytes per `(globalChunk,hv)` record.
+- Test constraint: use operator-local lightweight tests with `--repeat 1`; no ATK run is planned.
+
+### Upstream baseline before this change
+
+- The first build stopped because cached Catlass `41bf90da` did not match the newly required `3a6b6697`. The clean Catlass checkout was updated; Opbase worktree state was backed up under `/tmp/opbase-pre-restore-20261203.*` and restored after the build's own revision checkout. The retry built the single-operator package successfully.
+- The base wheel was rebuilt and installed because the previous installed wheel lacked `fla_npu_opp_manage` required by incremental run-package installation. `verify_libcust_opapi_md5.py` then matched the installed/built `libcust_opapi.so` and all 13 kernel objects.
+- Lightweight chunk32 now calls the public `ascendc.chunk_gated_delta_rule_fwd` entry because upstream removed the private `_aclnn_ctypes` module. CPU-only `dense-tail`, `varlen` and `varlen-empty` golden generation passed before device testing.
+- Device passes on Ascend 950, device 0, one iteration: minimal dense `T=32,B=Hk=Hv=1`; `case all` (dense T=65, varlen and varlen-empty); high parallelism `B=1,Hk=Hv=64,T=32`; GVA `Hk=1,Hv=4,T=65`; `allowNegEigval`; BF16 initial/final state. O and final_state met the existing `0.001/0.0001/0.1` mixed tolerance.
+- Pre-existing baseline limitation: `stateVFirst=true` fails the same lightweight comparison before any pipeline edit (O 439/8320 mismatches in the isolated run; final_state 9237/16384). `allowNegEigval` and BF16 initial state pass independently. This failure is not claimed as a new regression or fixed by the pipeline work.
+- Diagnostic host-wall performance for `B=Hk=Hv=1,T=1024`, warmup 5 and the pre-request 20-sample baseline: min 163.86 us, median 181.92 us, mean 315.96 us, max 690.24 us. This is not msprof evidence. Future lightweight runs use one iteration per the user's instruction and are not used for stable performance claims.
+
+### Trace and validation plan
+
+| Design item | Code location | Evidence / status |
+| --- | --- | --- |
+| Core allocation and chain mapping | chunk32 host tiling and `Kernel::Init` | Implemented; H=16 uses the low-parallelism boundary and H=17/H=64 exercise fallback; all passed one-iteration lightweight |
+| Producer parity schedule and exports | Producer AIC/AIV entry points | Implemented and built; dense 1/3/4/5-chunk and `--export-intermediates` runs passed |
+| Consumer recurrent schedule and H exports | Consumer AIC/AIV entry points | Implemented; dense/varlen/general/GVA/strong-gate runs passed |
+| Padded normalized Q/K and T/APrime records | Host workspace and GM helpers | 20992-byte records implemented; no illegal-GM failure in the passing matrix |
+| Cross-group credits and short/empty chains | mode-0/mode-2 helpers | Static 2080-schedule accounting passed; varlen with short/empty chains passed. Empty chains retain sync and state writeback without actual compute, as confirmed by the user |
+| Per-slot T/APrime releases | Consumer AIC loads, last L0 reads and tail drain | Static lifetime accounting and dense T=128/129 plus longer varlen runs passed |
+| Shared K/Q and matrix helpers | `L2NormNzVF`, `ScaleNz32VF`, normalized publish/credit helpers, `LoadPipelineMatrix` | Deduplicated after user review; full one-iteration regression rerun passed |
+| Unchanged high-parallelism route | Existing dense/varlen grid-stride loops | Upstream H=64 baseline and post-change H=17/H=64 lightweight runs passed |
+| Independent source review | Current uncommitted diff | No actionable correctness defects reported; reviewer did not build or run tests |
+
+### Implementation build and one-iteration results
+
+- The deduplicated source built successfully as a single-operator Ascend 950 package. The run package installed as overlay `b118b4c4b680450cace8f14989433fe5`. Installed/built `libcust_opapi.so` MD5 matched; all four active main-kernel objects were separately compared byte-for-byte with `build/binary/ascend950/bin/chunk_gated_delta_rule_fwd` and matched.
+- Every device run below used `--repeat 1` and the existing `0.001/0.0001/0.1` mixed tolerance. Passing cases: dense T=32/65/128/129; default varlen and varlen-empty; unequal packed lengths with empty sequences (`0,0,32,160,161,289`); GVA `Hk=1,Hv=4`; `--export-intermediates`; `allowNegEigval` with BF16 initial/final state; strong gate `gate_scale=100`; dense boundary H=16 and fallback H=17/H=64.
+- The `--export-intermediates` option actually allocates and writes recompute/H intermediates but compares only `o/final_state`. It does not claim intermediate-output numerical validation.
+- The attempted all-empty test with `T=64,cu=(0,0,0,0)` was rejected by the lightweight parser before DUT because the final offset must equal T. Physical `T=0` remains outside the current host contract (`tokens>0`); this was not a device failure. Empty sequences in legal packed inputs continue to participate in sync and write initial/zero state.
+- Post-change `stateVFirst=true` still fails with exactly the baseline mismatch counts (O 439/8320, final_state 9237/16384). This remains a pre-existing upstream issue, not a claimed pass or a newly localized regression.
+- A one-iteration diagnostic `B=Hk=Hv=1,T=1024`, warmup 5, completed in 217 us host-wall time. Per the user's one-iteration constraint, this is not compared statistically with the earlier 20-sample baseline and is not an msprof performance claim.
+- No ATK, MSS, determinism or stable performance acceptance was run.
+
+### Performance tracking
+
+| Model case | Round / status | Trigger or expected critical path | Structural decision / single variable | Accuracy | Before / after performance | Bottleneck change | Conclusion |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `B=Hk=Hv=1,T=1024`, chunk32 | Upstream baseline | KKT/QK/inverse and recurrent H/O share one group | Existing single-group route | Passed separately | Host-wall min/median 163.86/181.92 us; not msprof | Not profiled | Diagnostic baseline only |
+| `B=Hk=Hv=1,T=1024`, chunk32 | Implemented, lightweight passed | Spare AIC groups are idle | Two adjacent groups per chain plus required GM exchange | Passed for the documented matrix; stateVFirst remains a pre-existing failure | One post-change iteration 217 us; earlier baseline min/median 163.86/181.92 us; not same-sample statistics | Not profiled | No performance improvement claim |

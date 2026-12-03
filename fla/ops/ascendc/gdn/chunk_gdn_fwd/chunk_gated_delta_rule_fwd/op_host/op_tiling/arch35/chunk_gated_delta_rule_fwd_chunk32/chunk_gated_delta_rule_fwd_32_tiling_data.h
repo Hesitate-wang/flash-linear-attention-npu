@@ -25,6 +25,11 @@ struct ChunkGatedDeltaRuleFwd32TilingData {
     uint32_t allowNegEigval;
     // 1: write q_hat, k_hat and both rstd. 0 is the inference launch.
     uint32_t isOutL2norm;
+    // Low-parallelism adjacent Producer/Consumer groups and their GM records.
+    uint32_t pipeline;
+    uint32_t taskNum;
+    uint32_t totalChunks;
+    uint32_t maxChunks;
 };
 
 #endif
