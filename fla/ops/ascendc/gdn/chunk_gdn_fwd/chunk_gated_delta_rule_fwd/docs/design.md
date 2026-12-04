@@ -120,13 +120,17 @@ This route changes no public interface, CPU golden, numerical formula or output 
 | P0 | Producer parity-owner AIV | Raw Q/K/gate/beta load, L2 normalization and public L2/gate/beta exports | Padded normalized K/Q NZ in local L1 and GM |
 | P1 | Producer AIC | `KKT=K@K^T`, `QKT=Q@K^T`; BF16 inputs and FP32 accumulation | FP32 KKT/QK in owner AIV UB |
 | P2 | Producer owner AIV | Safe gate-ratio selection, 32x32 inverse, causal mask and public A export | BF16 T/APrime GM records |
-| C0 | Consumer parity-owner AIV | Load normalized K/Q and raw V/gate/beta; recompute sigmoid/cumsum and derive Kbg/QExp/Vb | Consumer-local L1 operands |
+| C0 | Consumer both AIVs, each owning 16 rows | Load normalized K/Q and raw V/gate/beta; recompute sigmoid/cumsum and derive Kbg/QExp/Vb | Consumer-local L1 operands assembled from two half-row uploads |
 | C1 | Consumer AIC + both AIV | `U=T@Vb`, `W=T@Kbg`, `VNew=U+W@H` | VNew/VNewG and recurrent state |
 | C2 | Consumer AIC + both AIV | `O=APrime@VNew+QExp@H`, `D=K^T@VNewG` | Public O/H/final state |
 
 Producer and Consumer retain the existing UB/L1/L0 absolute maps. The pipeline adds only GM workspace; public A remains optional and is never used as the T exchange buffer. Normalized Q/K records preserve the current 32-row padded-NZ UB representation: eight panels, each with 32 data blocks and one 32-byte bank pad, totaling 8448 bytes. This avoids the tight-NZ stride mismatch in the earlier abandoned implementation.
 
-With `R=totalChunks*Hv`, byte regions are `[0,8448R)` for Q, `[8448R,16896R)` for K, `[16896R,18944R)` for T and `[18944R,20992R)` for APrime. Records are chunk-major and head-second; varlen uses the same packed chunk prefix as H export. Every record has one producer and one consumer, so no GM overwrite acknowledgement is needed. Only flag-generation credits and Consumer L1 slots require release tracking.
+With `R=totalChunks*Hv`, byte regions are `[0,8448R)` for Q, `[8448R,16896R)` for K, `[16896R,18944R)` for T and `[18944R,20992R)` for APrime. T remains an ND record converted during GM-to-L1; APrime is a complete tight-NZ record written and read contiguously, matching chunk64's exchange model. Public A retains its existing ND semantics. Records are chunk-major and head-second; varlen uses the same packed chunk prefix as H export. Every record has one producer and one consumer, so no GM overwrite acknowledgement is needed. Only flag-generation credits and Consumer L1 slots require release tracking.
+
+Producer follows the chunk64 role architecture with chunk32-sized storage. Raw K/Q and normalized K/Q use pair-parity double buffers. Each normalized slot reserves the full 8448-byte padded-NZ pitch, not the 8192-byte tight payload; static address assertions keep the two K slots, two Q slots and KKT storage disjoint. Three gate slots hold G/energy/beta/rstd, and two full FP32 ratio tiles are precomputed during preprocess. Normalized K UB aliases the inverse L tile and normalized Q UB aliases X; an input MTE3 release is consumed before that alias changes phase. T/APrime use two independent output slots, each with an MTE3 output release consumed two pairs later or at the chain tail. Six dedicated 8 KiB L1 K/Q slots indexed by `((chunk>>1)%3)*2+(chunk&1)` protect three pair generations and both lanes; the current-generation KKT/QK waits provide their reuse credit.
+
+Consumer both AIVs execute identical stages on rows 0–15 and 16–31. Normalized K/Q use two 16-row padded-NZ UB slots with independent K/Q ready events, L1-upload releases and Q Vector-to-MTE2 releases. H has two full parity L1 slots. Public exports retain the existing chunk32 layout and ownership.
 
 ### 9.3 Synchronization and lifetime
 
@@ -141,48 +145,141 @@ Mode-4 remains group-local and owner-specific. AIV publishes base IDs to its AIC
 
 Consumer primes generations 0/1; Producer drains the final one or two generations. Dummy rounds contain no GM access but retain the same credit order. Consumer T/APrime L1 slots use parity. `MTE2_MTE1{0,1}` and `{2,3}` are ready events; `MTE1_MTE2{0,1}` and `{2,3}` are independent releases after the final L1-to-L0 read. A later same-slot GM copy waits only its matching release, and the chain tail drains the final active slots.
 
+Consumer group-local mode-4 readiness follows chunk64 `AicWaitBoth`/`AicPublishToBoth`: both half-row AIVs publish base/`+16` IDs and AIC waits both, while AIC publishes each result to both AIVs.
+
+| Flag | Producer of the event | Consumer wait point (chunk64 equivalent) |
+| --- | --- | --- |
+| `kFlagQk` | AIV after Vb, K and Kbg L1 uploads | AIC before the T load and `T@Kbg` (`kConsW`; Vb precedes Kbg on MTE3, so this also covers `kConsU`) |
+| `kFlagQ` | AIV after QExp L1 upload | AIC before QS-C1 (`kConsQExp`) |
+| `kFlagH0` / `kFlagH` | AIV after each StateAdd panel's H upload | AIC before QS-C1 / QS-C2 (`kConsS` / `kConsS1`) |
+| `kFlagP` / `kFlagP1` | AIC after each W@H VNew FP32 Fixpipe | AIV before the matching VNewG panel (`kConsP` / `kConsP1`) |
+| `kFlagV` / `kFlagV1` | AIV after each VNewG L1 panel | AIC before D-C1 / D-C2; `[V,K]` state waits both before D-C1 (`kConsRight` / `kConsRight1`) |
+| `kFlagD` / `kFlagD1` | AIC after each D state-column panel Fixpipe | AIV before StateAdd-C1 / C2 (`kConsD` / `kConsD1`) |
+| `kFlagO` | AIC after the scaled O Fixpipe | AIV MTE3 before the O store (`kConsOL`) |
+
+There is no Consumer O-store acknowledgement. As in chunk64, `kFlagV(i+1)` is set on AIV MTE3 behind the O store of chunk `i`, and the AIC waits it before D-C1 and therefore before the next O Fixpipe overwrites `ubO_`. The legacy route keeps `kFlagOd`.
+
 Consumer uses the existing `WaitHForWH`, H-export and `DrainExport` behavior. Producer writes hats/rstd/g_cumsum/beta_eff/A; Consumer writes O/H/final_state. Consumer Kbg/QExp are computed from BF16 normalized records, adding one BF16 rounding relative to the original register-local scaling. All other formulas and FP32 state accumulation order are unchanged.
+
+Producer public-export synchronization keeps immediate drains after K-hat (the following Q export VF rewrites the shared rstd slot), gate and Q-hat stores. Public A needs no drain: its MTE3 read precedes the slot's T/APrime output release, which the pair+2 Cast already waits.
 
 ### 9.4 Schedule
 
 ```text
 Producer AIV lane s:
-  if chunk s exists: load(s), normalize/publish K/Q(s)
+  prologue: Load(s) -> PrepareK/Gate/Q(s), including ratio(s) and K/Q publication
+            -> Load(s+2)
   for c=s; c<localChunks; c+=2:
-    if c+2 exists: issue raw load(c+2)
-    wait local KKT(c) -> write T(c) -> set mode-2 T
-    wait local QK(c)  -> write APrime(c) -> set mode-2 APrime
-    if c+2 exists: normalize/publish K/Q(c+2)
-  publish dummy normalized K/Q generations and drain final credits/exports
+    PrepareK/Gate/Q(c+2) in the opposite input/ratio slot
+    Load(c+4)
+    wait local KKT(c) and the current normalized-input release
+    build L from KKT/beta/ratio(c), solve X in the aliased normalized UB
+    wait the pair-2 output release, cast/write T(c), set mode-2 T
+    wait local QK(c), apply ratio(c), write APrime(c)
+    set the current output MTE3 release and mode-2 APrime
+  drain the final two output releases and normalized generations
 
 Producer AIC:
   for p=0..globalPairs-1:
     if p>=2: wait T/APrime credits for p-2
-    run KKT/QK for valid chunks 2p and 2p+1
+    run KKT for both lanes, then QK for both lanes
     for a local pair: wait both T stores, set global T(p),
                       wait both APrime stores, set global APrime(p)
     otherwise: set dummy T/APrime(p)
   drain final credits and local L0 events
 
-Consumer AIV lane s:
-  prime normalized K/Q pair 0/1 and join pair 0
-  load the first owned normalized/V/gate/beta chunk when present
-  initialize state; publish local K/Vb/Kbg/QExp; upload initial H
-  for c=0..maxChunks-1:
-    for a valid c: wait VNew, compute VNew/VNewG
-    at even c: join the next normalized pair and issue owned c+2/c+3 loads
-    for a valid c: wait D, update/upload H, publish owned c+2 operands,
-                   wait O and store this AIV's output half
+Consumer AIV, identical on both lanes except for the 16-row half:
+  prologue: prime the Vb/Kbg/QExp UB releases, issue gate/V(0),
+            preprocess gate(0), issue the initial-state GM read (MTE2 event 2),
+            issue gate/V(1) when present, compute Vb(0), preload normalized
+            Q/K(0/1), compute Kbg(0), upload Vb/K/Kbg(0) -> kFlagQk,
+            compute/upload QExp(0) -> kFlagQ, convert the initial state,
+            upload H -> kFlagH0/kFlagH, prepare decay(0)
+  for i=0..maxChunks-1:
+    preprocess gate(i+1)
+    preload normalized Q/K(i+1)
+    issue gate(i+2) and V(i+2)
+    compute Vb(i+1) and Kbg(i+1)
+    wait P0 -> VNew-decay columns 0..63 -> publish V half 0
+    wait P1 -> VNew-decay columns 64..127 -> publish V half 1
+    upload Vb/Kbg and compute/upload QExp(i+1)
+    wait D0 -> StateAdd columns 0..63 -> upload S half 0 and prepare decay(i+1)
+    wait D1 -> StateAdd columns 64..127 -> upload S half 1
+    wait O -> UB2GM O(i), with no store acknowledgement
   an empty chain writes initial/zero state; drain exports and write final state
 
-Consumer AIC:
-  prime T/APrime pair 0/1 and local L0 events
+Consumer gate/beta/energy uses three modulo-3 slots and raw V uses two parity
+slots. Every gate reload first drains earlier Vector work (`V_MTE2` 5), as
+chunk64 IssueGateInputs does. Normalized K/Q and all derived operands are loaded
+and computed in 16-row halves. Vb, Kbg and QExp UB staging each own one MTE3-to-
+Vector release (IDs 3/4/5), set after that buffer's L1 upload and waited before
+its next Vector write; the K UB slot is released to the chunk+2 load right after
+the K upload, and the Q UB slot right after the QExp Vector read. VNew uses two
+64-column generations with two simultaneous Fixpipe outputs:
+FP32 ND UB for the Vector decay computation and BF16 NZ L1 for the O operand.
+There is no pipeline UB-VNew-to-L1 round trip. Each direct L1 half publishes a
+FIX_MTE1 release consumed before O loads the full VNew tile. Consumer AIV reads
+FP32 UB VNew, computes VNewG in FP32, converts only that Cube operand to BF16,
+and uploads VNewG/Right to L1. D likewise Fixpipes its two state-column panels
+as FP32 NZ UB, each panel split by rows between the AIVs; StateAdd reads FP32 D
+directly without a BF16 round trip. The FP32 state and BF16 H mirror remain
+separate. The next decay is prepared between the two StateAdd halves.
+
+Consumer AIC (chunk64 RunCubePrepare -> RunCubeQs -> RunCubeAfterWu):
+  prime T/APrime pair 0/1, M_MTE1(0) and L0 releases 0..5
   for c=0..maxChunks-1:
-    at even c: join T(pair(c)) and issue valid even/odd GM-to-L1 loads
+    at even c: join T/APrime(pair(c)) and issue valid even/odd GM-to-L1 loads
     for a valid c:
-      wait local operands and T readiness; queue U/W
-      at even c: join APrime and issue its pair loads
-      W@H/VNew -> QExp@H/D -> APrime@VNew -> O
-      set per-slot T/APrime releases after their last L0 reads
-  drain final slot releases and local L0 events
+      Prepare: wait kFlagQk; chunk-head M_MTE1(0) retires the previous O GEMM;
+               load T once, release its L1 slot; T@Kbg -> W Fixpipe to L1
+               (FIX_MTE1 0); T@Vb -> U in L0C, completion left in flight
+      QS:      wait kFlagQ and H-C1; QExp@H-C1 into QS accumulator(c&1);
+               wait H-C2; QExp@H-C2 (issued under T@Vb)
+      AfterWu: retire T@Vb, wait W in L1, load W; W@H-C1 -> VNew half 0
+               (kFlagP); W@H-C2 -> VNew half 1 (kFlagP1)
+               wait VNewG-C1 ([V,K]: both halves); load the full 128-row D
+               operand once; D-C1 -> both AIVs' rows (kFlagD)
+               load APrime behind QExp; wait VNewG-C2; D-C2 (kFlagD1) while
+               the full VNew loads into the released H-C2 slot
+               APrime@VNew accumulates into QS accumulator(c&1) -> scaled O (kFlagO)
+  drain final matrix releases, M_MTE1(0) and L0 releases 0..5
 ```
+
+### 9.5 Chunk32 Consumer L0 layout and release ownership
+
+The Consumer follows the chunk64 QS-before-WH architecture with chunk32-sized
+regions. L0C uses `[0,16 KiB)` for U/VNew, `[32,48 KiB)` for W scratch,
+`[64,128 KiB)` for the two 128x64 FP32 D state-column panels, and
+`[128,144 KiB)` / `[160,176 KiB)` for even/odd QS/O accumulators. The 176 KiB
+peak is below the 256 KiB L0C budget. Producer/legacy L0C bank 1 uses 32 KiB so
+its result regions remain disjoint.
+
+L0A bank 0 holds T, then corrected W, then the full 128x32 transposed D operand
+(K for `[K,V]`, VNewG for `[V,K]`) at ordered points. Bank 1 holds QExp in its
+first 8 KiB and APrime at byte offset 8 KiB. L0B has four 16 KiB slots: Kbg/Vb
+use slots 0/1 and are reused by the D-C1/D-C2 B panels, QS and W@H retain H in
+slots 2/3, and O's VNew reuses slot 3 after D-C1 retires (W@H-C2 is earlier in
+Matrix order).
+
+`M_MTE1(0)` is the only cross-GEMM L0 operand token, as in chunk64: it is primed
+once, waited at the chunk head (retiring the previous O GEMM), after T@Vb,
+between W@H panels, before the D operand load and before the VNew load, and set
+after each of those GEMMs. `M_MTE1(1)` is local to the D-C2/O hand-off.
+`MTE1_M(0)` is always set and waited back to back.
+
+FIX_M ownership is 0=U/VNew, 1=W, 2/5=even/odd QS-O and 3/4=D-C1/C2. The
+pipeline Consumer primes and drains all six IDs. QS initialization waits only
+the same-parity O release. `FIX_MTE1(0)` carries W to its deferred L0A reload
+and then VNew-C1; `FIX_MTE1(1)` carries VNew-C2. `ubO_` reuse needs no store
+acknowledgement (Section 9.3).
+
+Pipeline FP32 UB staging uses phase-disjoint aliases. FP32 VNew occupies the
+legacy BF16-D staging interval. FP32 D occupies the legacy U/VNew/VNewG/O
+interval after their current L1 consumers have retired; pipeline O staging moves
+to the otherwise unused raw-Q interval. BF16 initial/final-state staging shares
+the H-export interval, which is legal because initial/final state conversion and
+per-chunk H export are disjoint phases. The asynchronous initial-state read keeps
+these intervals legal: FP32 staging overlaps gate slot 1's Be, all of gate slot 2
+and FP32 D, whose first writers are PreparePipelineGate(1), the barrier-guarded
+IssuePipelineGate(2) and the chunk-0 D Fixpipe, all after the conversion. Static
+assertions cover the FP32 VNew/D interval ends.

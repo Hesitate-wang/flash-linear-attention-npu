@@ -104,3 +104,68 @@ The development host is macOS without `ccec`, `ascendc++`, an Ascend toolkit or 
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `B=Hk=Hv=1,T=1024`, chunk32 | Upstream baseline | KKT/QK/inverse and recurrent H/O share one group | Existing single-group route | Passed separately | Host-wall min/median 163.86/181.92 us; not msprof | Not profiled | Diagnostic baseline only |
 | `B=Hk=Hv=1,T=1024`, chunk32 | Implemented, lightweight passed | Spare AIC groups are idle | Two adjacent groups per chain plus required GM exchange | Passed for the documented matrix; stateVFirst remains a pre-existing failure | One post-change iteration 217 us; earlier baseline min/median 163.86/181.92 us; not same-sample statistics | Not profiled | No performance improvement claim |
+
+## 2026-12-03 chunk64-aligned pipeline reorder
+
+- Producer now follows `Load(s) -> Publish(s) -> Load(s+2)`, then `Publish(c+2) -> Load(c+4) -> inverse(c) -> QKMask(c)`. Six dedicated K/Q L1 slots protect three pair generations, gate/beta is snapshotted before next preprocessing, and the AIC L1 credit is published only after the current Q/K L1-to-L0 read.
+- Consumer has no parity owner. Both AIVs execute the same stages on 16-row halves, assemble full L1 tiles from two half-row uploads, and use mode-4 base/+16 readiness. Input preparation follows gate(i+1), normalized Q/K(i+1), gate/V(i+2), Vb/Kbg(i+1), two VNew halves, Vb/Kbg upload and QExp, two D/StateAdd halves, then O(i).
+- VNew and D use 64-column Fixpipe generations. VNew keeps a 128-element destination row stride and releases `FIX_M(0)` only after the second half. D publishes D0 after both AIVs have the first 64 columns and D1 after the second 64 columns. Next decay is prepared between StateAdd halves with the current decay saved before the next-round update.
+- Final synchronization remains mode-4. An AIV-to-AIC mode-2 aggregation experiment timed out and was rolled back; it is not part of the accepted implementation.
+- The final single-operator package built and installed successfully. Every lightweight invocation used `--repeat 1` and a 20-second outer timeout.
+- Final regression passed dense T=65/128/129, default varlen and varlen-empty, unequal packed lengths with empty sequences (`0,0,32,160,161,289`), `--export-intermediates`, `allowNegEigval` with BF16 state, strong gate `gate_scale=100`, GVA `Hk=1,Hv=4`, boundary H=16 and fallback H=17/H=64. O and final_state met the existing `0.001/0.0001/0.1` mixed tolerance. No ATK, MSS, determinism or stable performance claim was made.
+
+## 2026-12-04 complete chunk64-architecture alignment
+
+### Architecture and implementation
+
+- Reference: `gdn_fwd_chunk_64_dev` commit `4249ec0c`. Chunk32 retains its public ABI, 32x32 inverse, padded-NZ Q/K records and non-pipeline fallback.
+- Producer now uses pair-double-buffered raw/normalized K/Q, three gate slots, two precomputed ratio tiles, normalized-UB/L-X phase aliases, two T/APrime output slots and independent input/output MTE3 releases with tail drains. Producer KKT/QK uses the chunk64 fixed event-0 sequence and separate KKT/QK L0C regions.
+- Consumer uses pair-double-buffered normalized K/Q with chunk64 K/Q/V/gate/initial-state MTE2 event ownership, Q UB and L1 upload releases, two parity H slots, QS-before-WH, independent L0A APrime storage, four 16 KiB L0B slots, even/odd QS-O L0C accumulators and six region-specific FIX_M releases. Internal APrime exchange is tight NZ; public A remains ND.
+- Root implementation defect found during validation: normalized Q/K slots had been sized as 8192-byte tight tiles although `L2NormNzVF` writes the 8448-byte padded-NZ representation. Each adjacent slot therefore overlapped by 256 bytes. The Producer map now uses `kNz32Pitch` for slot strides and static assertions cover every adjacent region. After this correction, former middle-pair stale O errors disappeared.
+
+### Build and device evidence
+
+- The final single-operator Ascend 950 package built and installed successfully. `libcust_opapi.so` MD5 matched the fresh build; all four `ChunkGatedDeltaRuleFwd` kernel objects were separately compared byte-for-byte with the installed layer `9ddae80d0a954d739478a0772ed792f4` and matched. `git diff --check` and `compare_contract.py` passed.
+- Every device invocation used `--repeat 1` and the existing `0.001/0.0001/0.1` tolerance. Dense H=1 T=32/128/129/224/256/512 passed O and final_state with zero mismatches. Dense H=16 T=129 and fallback H=17 T=129 passed. GVA Hk=1,Hv=4 and default `case all` passed. Export/general T=512, strong-gate T=512, and allowNegEigval+BF16-state T=65 passed.
+- Long packed varlen `T=320,cu=(0,0,320,320)` covers a ten-chunk chain with empty sequences and passed. The original failure `B=1,Hk=Hv=16,T=8192,seed=19` passed: O maximum absolute error `0.0001220703125`, final_state maximum absolute error `0.0006940215826034546`, both zero mismatches and 100% fulfillment. Log: `tests/logs/20261204_124818_182706_dense-tail`.
+- Additional BF16-state boundary: allowNegEigval with T=129 passed O but final_state had two mismatches (99.98779296875% fulfillment, maximum absolute error 0.001953125). The same result repeated. This is not claimed as a pass or hidden by tolerance relaxation; the pre-existing T=65 regression shape passes.
+- No ATK, MSS, determinism, stateVFirst fix or stable performance claim was made. `stateVFirst` remains the previously documented pre-existing issue.
+
+### FP32 VNew/D follow-up
+
+- Pipeline VNew now Fixpipes simultaneously to FP32 UB for Vector decay and BF16 L1 for O. AIV computes VNewG from FP32 UB and uploads only VNewG/Right; O waits the direct-L1 FIX_MTE1 releases. D Fixpipes to FP32 NZ UB and StateAdd consumes FP32 D. BF16 remains only at the required BF16 Cube operand mirrors and public output casts.
+- The final package installed as layer `d2ee74e99c3245708e045ad3086ee768`; all four kernel objects matched the fresh build. `git diff --check` and comparison-helper self-test passed.
+- Former T=129 allowNeg BF16-state failure now passes with zero mismatches. AllowNeg BF16 T=65/129/160/512 and FP32-state T=128/129/160/512 pass O and final_state. Default dense/varlen/export/strong-gate/GVA/H16/H17/long-varlen regressions passed.
+- Original T=8192,H=16 passed again with zero mismatches; O maximum absolute error `0.0001220703125`, final_state maximum absolute error `0.0005001388490200043`. Log: `tests/logs/20261204_133645_526685_dense-tail`.
+- Remaining BF16 boundary: allowNeg T=128 with BF16 initial/final state has two final_state mismatches (99.98779296875% fulfillment, maximum absolute error 0.001953125), while the same FP32-state shape and BF16 T=129/160/512 pass. This remains explicitly open; no tolerance was changed.
+
+### msprof and remaining BF16 rounding analysis
+
+- `msprof op` profiled `B=1,Hk=Hv=16,T=8192`, chunk32, device 0, with application warmup 5 and DUT repeat 1. Kernel `ChunkGatedDeltaRuleFwd_140ef5b4f1efa7e16aa1d012b9a33fd2_32_mix_aic` reported `Task Duration(us)=465.665985`, `Block Dim=32`, `Mix Block Dim=64`, frequency 1650 MHz. Result: `tests/logs/msprof_20261204_134100_b1h16t8192/OPPROF_20261204134735_CNCDDHQUYXUNLXJP/ChunkGatedDeltaRuleFwd_140ef5b4f1efa7e16aa1d012b9a33fd2_32_mix_aic/0/OpBasicInfo_20261204134807104.csv`. One GDN profile record was generated; this is a single diagnostic duration, not a multi-sample performance claim.
+- Per-role PipeUtilization statistics cover 16 Producer groups and 16 Consumer groups (32 AIVs per role). Producer mean AIV time/Vec time/Vec ratio were `452.694/277.775 us/61.360%`; Consumer means were `463.055/200.138 us/43.221%`. Consumer median Vec time/ratio were `199.257 us/43.085%`; one Consumer AIV outlier was 224.792 us. Producer mean Scalar/MTE2/MTE3 times were `99.735/85.945/131.695 us` (22.031/18.985/29.091%); Consumer values were `184.114/169.267/102.362 us` (39.761/36.555/22.106%). These pipe ratios overlap and must not be summed.
+- Producer mean AIC Cube/Fixpipe times were `9.930/25.823 us` (2.193/5.703%); Consumer values were `74.473/265.911 us` (16.106/57.506%). Producer mean AIC time was 452.842 us and Consumer mean AIC time was 462.403 us. The 465.666 us kernel duration is therefore bounded by the slow Consumer groups, not by Producer Vec alone: Producer Vec is longer, but Consumer Scalar, MTE2 and Fixpipe form the critical path. No unprofiled stable baseline was measured, so the absolute profiled duration is not claimed as instrumentation-free runtime.
+- The two remaining BF16 elements differ from golden by exactly one BF16 ULP at magnitude 0.25 (`0.001953125`). Their unrounded FP64 golden values are `0.25283733010292053` and `0.25846654176712036`, respectively only `9.24e-5` and `3.23e-4` below the BF16 rounding midpoints `0.2529296875` and `0.2587890625`. Small residual FP32 operation-order/Cube-input rounding moves DUT across those midpoints and flips the final BF16 value by one ULP.
+- A CPU model matching the current FP32 VNew/D path reproduces one flip exactly and has the same error magnitude/distribution; removing any single remaining BF16 Cube-input mirror does not eliminate all boundary flips. The same T=128 shape with FP32 state passes with zero mismatches. Evidence therefore points to final BF16 rounding near midpoints combined with the strict 99.99% count requirement (two failures exceed the allowance for 16384 elements), not a remaining D/VNew BF16 conversion or synchronization defect. Any tolerance change requires separate value-range calibration; none is applied here.
+
+## 2026-12-04 chunk64 sync/pipeline re-alignment (pending device validation)
+
+### Reference and scope
+
+- Reference: `gdn_fwd_chunk_64_dev` `chunk_64_sparse/sparse_{pipeline,sync,producer,consumer}.h`. Only the `B*Hv<=AIC/2` pipeline route changes; public ABI, CPU golden, formulas, tolerances and the legacy grid-stride route are unchanged. Producer AIC/AIV main-path synchronization already matched chunk64 and is not reordered.
+- Consumer AIC now follows chunk64 `RunCubePrepare -> RunCubeQs -> RunCubeAfterWu`: wait `kFlagQk` (not `kFlagQ`) before T; `T@Kbg` before `T@Vb`, with the W L1->L0A reload deferred until after QS so QS loads no longer queue behind the W Fixpipe; `kFlagQ` only before QS-C1; one `M_MTE1(0)` cross-GEMM token.
+- Consumer D is split by state-column panel as chunk64: full 128x32 transposed operand loaded once, D-C1 waits only `kFlagV` for `[K,V]` state (`[V,K]` waits both halves before D-C1), each panel Fixpipes 64 rows to each AIV via `FixpipeHalfFp32UbNz`. AIV StateAdd panel semantics (`kFlagD` = columns 0..63, `kFlagD1` = 64..127) are unchanged.
+- Consumer O store acknowledgement `kFlagOd` is removed from the pipeline route (chunk64 has none); `ubO_` reuse is ordered by `kFlagV(i+1)` riding AIV MTE3 behind O(i). Legacy `StoreO` keeps it.
+- Consumer AIV: chunk64 prologue order (initial-state GM read issued after gate(0) on MTE2 event 2, converted after the chunk-0 operand upload, H published last); per-buffer Vb/Kbg/QExp MTE3->V releases 3/4/5 replace the single `nzArmed_` release; K UB slot released right after its K upload and Q UB slot right after the QExp Vector read; every gate reload drains Vector first (also closes the prologue race between `GenAuxMatrixVF`'s identity write and gate slot 1 beta, which aliases `kUbEye`).
+- Producer: the public-A export drain is removed (covered by the T/APrime output release). K-hat/gate/Q-hat export drains are intentionally kept; chunk64's deferred MTE3->MTE2 export releases leave a Vector tail-clear hole and are not copied.
+- Dead pipeline branches in the legacy consumer cube helpers (`MatmulAvAndKbgLoadW`, `MatmulWHCols64To127WriteVnew`, `MatmulQexpHAndD`, `MatmulAttnVnew`) and `LoadInitial` are restored to upstream text.
+
+### Required validation (not yet run)
+
+| Item | Command / case | Status |
+| --- | --- | --- |
+| Single-operator build and install | existing chunk32 build flow | Pending (user) |
+| Dense regression | lightweight `--repeat 1`: H=1 T=32/65/128/129/224/256/512; H=16 T=129/8192; fallback H=17 | Pending |
+| Varlen / empty chains | default `case all`; `T=320,cu=(0,0,320,320)`; `0,0,32,160,161,289` | Pending |
+| General template | `--export-intermediates`, strong gate, GVA `Hk=1,Hv=4`, allowNegEigval with BF16 and FP32 initial/final state | Pending |
+| stateVFirst | same lightweight case as before; previously a pre-existing failure, record whether the mismatch counts change | Pending |
+| Performance | msprof `B=1,Hk=Hv=16,T=8192`, compare with the 465.666 us diagnostic record | Pending |

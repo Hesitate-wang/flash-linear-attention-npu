@@ -204,6 +204,31 @@ __aicore__ inline void FixpipeBf16UbNz(LocalTensor<bfloat16_t> ub, LocalTensor<f
     AscendC::Fixpipe<bfloat16_t, float, kFixUbNz>(ub, l0C, p);
 }
 
+// srcM is the L0C tile height when only m of its rows are sent (0 means m).
+__aicore__ inline void FixpipeFp32UbNz(LocalTensor<float> ub, LocalTensor<float> l0C, int m, int n,
+                                       uint8_t subBlk = 0, int srcM = 0)
+{
+    AscendC::FixpipeParamsArch3510<AscendC::CO2Layout::NZ> p;
+    p.nSize = static_cast<uint16_t>(n);
+    p.mSize = static_cast<uint16_t>(m);
+    p.srcStride = static_cast<uint16_t>(srcM == 0 ? m : srcM);
+    p.dstStride = static_cast<uint32_t>(m) * 16;
+    p.quantPre = QuantMode_t::NoQuant;
+    p.dualDstCtl = 0;
+    p.subBlockId = (subBlk != 0);
+    p.isChannelSplit = false;
+    AscendC::Fixpipe<float, float, kFixUbNz>(ub, l0C, p);
+}
+
+// [m, n] FP32 L0C NZ split by rows, as chunk64 FixF32NzHalves: AIV0 receives
+// rows 0..m/2-1 and AIV1 rows m/2..m-1, each as an (m/2)-row NZ UB tile.
+__aicore__ inline void FixpipeHalfFp32UbNz(LocalTensor<float> ub, LocalTensor<float> l0C, int m, int n)
+{
+    FixpipeFp32UbNz(ub, l0C, m / 2, n, 0, m);
+    FixpipeFp32UbNz(ub, l0C[(m / 2) * 16], m / 2, n, 1, m);
+}
+
+
 constexpr AscendC::FixpipeConfig kFixNzL1 = {AscendC::CO2Layout::NZ, false};
 
 // L0C fp32 NZ -> L1 bf16 NZ, C0=16. Column-fractal stride is m * 16 elements.
@@ -227,13 +252,13 @@ __aicore__ inline void FixpipeBf16L1(LocalTensor<bfloat16_t> l1, LocalTensor<flo
 // scale == 0 keeps a plain cast. A nonzero scale is applied in the fixpipe
 // (fp32 multiply, then bf16), so the vector core does not scale o again.
 __aicore__ inline void FixpipeHalfBf16(LocalTensor<bfloat16_t> ub, LocalTensor<float> l0C, int m, int n,
-                                       float scale = 0.f)
+                                       float scale = 0.f, uint32_t dstStride = 0)
 {
     FixpipeParamsArch3510<CO2Layout::ROW_MAJOR> p;
     p.nSize = static_cast<uint16_t>(n);
     p.mSize = static_cast<uint16_t>(m / 2);
     p.srcStride = static_cast<uint16_t>(m);
-    p.dstStride = static_cast<uint32_t>(n);
+    p.dstStride = dstStride == 0 ? static_cast<uint32_t>(n) : dstStride;
     if (scale == 0.f) {
         p.quantPre = QuantMode_t::F322BF16;
     } else {
@@ -254,6 +279,26 @@ __aicore__ inline void FixpipeHalfBf16(LocalTensor<bfloat16_t> ub, LocalTensor<f
     Fixpipe<bfloat16_t, float, kFixUbNz2Nd>(ub, l0C, p);
     p.subBlockId = true;
     Fixpipe<bfloat16_t, float, kFixUbNz2Nd>(ub, l0C[16 * 16], p);
+}
+
+__aicore__ inline void FixpipeHalfFp32(LocalTensor<float> ub, LocalTensor<float> l0C, int m, int n,
+                                      uint32_t dstStride = 0)
+{
+    FixpipeParamsArch3510<CO2Layout::ROW_MAJOR> p;
+    p.nSize = static_cast<uint16_t>(n);
+    p.mSize = static_cast<uint16_t>(m / 2);
+    p.srcStride = static_cast<uint16_t>(m);
+    p.dstStride = dstStride == 0 ? static_cast<uint32_t>(n) : dstStride;
+    p.quantPre = QuantMode_t::NoQuant;
+    p.dualDstCtl = 0;
+    p.isChannelSplit = false;
+    p.params.ndNum = 1;
+    p.params.srcNdStride = 0;
+    p.params.dstNdStride = 0;
+    p.subBlockId = false;
+    Fixpipe<float, float, kFixUbNz2Nd>(ub, l0C, p);
+    p.subBlockId = true;
+    Fixpipe<float, float, kFixUbNz2Nd>(ub, l0C[16 * 16], p);
 }
 
 }  // namespace GdnFwd32
