@@ -99,7 +99,7 @@ Python 接受 `a_log=None, dt_bias=None` 预留参数；当前仅支持
 ## 验证
 
 ATK 用例和执行说明位于
-[`tests/atk/chunk_gated_delta_rule_fwd`](../../../../../../tests/atk/chunk_gated_delta_rule_fwd/README.md)。
+[`tests/atk_chunk64/README.md`](tests/atk_chunk64/README.md)。
 精度双标杆分别使用融合算子、上述公开算子链和 FP64 recurrence，并在相同冻结输入上比较结果。
 
 ACLNN ABI 合同可通过以下命令检查：

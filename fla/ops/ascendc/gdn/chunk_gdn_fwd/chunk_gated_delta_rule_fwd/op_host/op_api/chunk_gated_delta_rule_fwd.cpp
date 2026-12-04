@@ -2,7 +2,10 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  */
+#include "../gdn_dfx_report.h"
 #include "chunk_gated_delta_rule_fwd.h"
+
+#include <string>
 
 #include "opdev/make_op_executor.h"
 #include "opdev/op_dfx.h"
@@ -68,7 +71,9 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
     const aclTensor *chunkIndices = ConvertMetadata(chunkIndicesOptional, executor);
     if ((cuSeqlensOptional != nullptr && cuSeqlens == nullptr) ||
         (chunkIndicesOptional != nullptr && chunkIndices == nullptr)) {
-        OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "Convert Phase 6 metadata failed.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            GDN_OP_NAME, "ConvertMetadata",
+            "cu_seqlens/chunk_indices conversion returned null; expected valid metadata tensors");
         return {nullptr, nullptr, nullptr, nullptr};
     }
 
@@ -107,7 +112,9 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
         }
         if (qHat == nullptr || kHat == nullptr || qRstd == nullptr || kRstd == nullptr ||
             betaEff == nullptr || h == nullptr) {
-            OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "Create optional output placeholder failed.");
+            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                GDN_OP_NAME, "optional output allocation",
+                "AllocTensor returned null for q_hat/k_hat/q_rstd/k_rstd/beta_eff/h placeholder");
             return {nullptr, nullptr, nullptr, nullptr};
         }
     }
@@ -123,7 +130,9 @@ const std::array<const aclTensor *, 4> ChunkGatedDeltaRuleFwd(
                 stateVFirst, allowNegEigval, isOutL2norm, outputH, outputBetaEff,
                 fusedPrepare, useQkL2norm, useExp2, useBetaSigmoid, outputA));
     if (ret != ACLNN_SUCCESS) {
-        OP_LOGE(ACLNN_ERR_PARAM_INVALID, "ADD_TO_LAUNCHER_LIST_AICORE ChunkGatedDeltaRuleFwd failed.");
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            GDN_OP_NAME, "ADD_TO_LAUNCHER_LIST_AICORE",
+            ("actual status=" + std::to_string(ret) + "; expected ACLNN_SUCCESS").c_str());
         return {nullptr, nullptr, nullptr, nullptr};
     }
     return {oOut, finalStateOut, gCumsumBthOut, aOut};

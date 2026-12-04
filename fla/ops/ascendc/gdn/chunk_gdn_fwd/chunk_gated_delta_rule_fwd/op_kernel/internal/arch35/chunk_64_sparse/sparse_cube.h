@@ -6,6 +6,7 @@
 #define GDN_CHUNK64_SPARSE_CUBE_H
 
 #include "sparse_common.h"
+#include "sparse_state_layout.h"
 
 namespace GdnChunk64Sparse {
 
@@ -36,6 +37,22 @@ __aicore__ inline void LoadB(LocalTensor<bfloat16_t> l0, LocalTensor<bfloat16_t>
     p.srcStride = p.mStep;
     p.dstStride = static_cast<uint16_t>(transpose ? n / 16 : p.mStep);
     p.ifTranspose = transpose;
+    p.sid = 0;
+    LoadData(l0, l1, p);
+}
+
+__aicore__ inline void LoadBStateVFirst(LocalTensor<bfloat16_t> l0, LocalTensor<bfloat16_t> l1,
+                                         uint32_t rowOffset)
+{
+    const auto contract = MakeStateVFirstLoadParams(rowOffset, kDim, kHalfDim, kDim);
+    LoadData2DParamsV2 p{};
+    p.mStartPosition = contract.mStartPosition;
+    p.kStartPosition = contract.kStartPosition;
+    p.mStep = contract.mStep;
+    p.kStep = contract.kStep;
+    p.srcStride = contract.srcStride;
+    p.dstStride = contract.dstStride;
+    p.ifTranspose = contract.ifTranspose;
     p.sid = 0;
     LoadData(l0, l1, p);
 }

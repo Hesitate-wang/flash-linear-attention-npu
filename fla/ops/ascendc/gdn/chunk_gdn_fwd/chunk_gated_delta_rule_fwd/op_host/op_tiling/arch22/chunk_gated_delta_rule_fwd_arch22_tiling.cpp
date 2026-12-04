@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  */
+#include "../../gdn_dfx_report.h"
 #include "../../chunk_gated_delta_rule_fwd_tiling.h"
 
 #include "../../../op_kernel/internal/arch22/operators/chunk_fwd_o/op_kernel/chunk_fwd_o_struct.h"
@@ -171,7 +172,7 @@ ge::graphStatus BuildAbcCubeTiling(uint64_t bt, uint64_t k, ge::DataType dtype,
 ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context)
 {
     OP_CHECK_IF(context == nullptr || context->GetAttrs() == nullptr,
-                OP_LOGE("ChunkGatedDeltaRuleFwd", "Invalid tiling context."),
+                GDN_OP_LOGE("ChunkGatedDeltaRuleFwd", "Invalid tiling context."),
                 return ge::GRAPH_FAILED);
     const auto *qShape = context->GetOptionalInputShape(INPUT_Q);
     const auto *kShape = context->GetOptionalInputShape(INPUT_K);
@@ -187,7 +188,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
                     betaShape->GetStorageShape().GetDimNum() != 3 ||
                     aShape->GetStorageShape().GetDimNum() != 4 ||
                     gShape->GetStorageShape().GetDimNum() != 3,
-                OP_LOGE(context->GetNodeName(), "Phase 6 requires rank-4 q/k/v/A and rank-3 beta/raw_g."),
+                GDN_OP_LOGE(context->GetNodeName(), "Phase 6 requires rank-4 q/k/v/A and rank-3 beta/raw_g."),
                 return ge::GRAPH_FAILED);
     const auto *qDesc = context->GetInputDesc(INPUT_Q);
     const auto *kDesc = context->GetInputDesc(INPUT_K);
@@ -197,7 +198,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     const auto *gDesc = context->GetInputDesc(INPUT_RAW_G);
     OP_CHECK_IF(qDesc == nullptr || kDesc == nullptr || vDesc == nullptr || betaDesc == nullptr ||
                     aDesc == nullptr || gDesc == nullptr,
-                OP_LOGE(context->GetNodeName(), "Phase 6 requires valid input descriptors."),
+                GDN_OP_LOGE(context->GetNodeName(), "Phase 6 requires valid input descriptors."),
                 return ge::GRAPH_FAILED);
     const ge::DataType inputDtype = qDesc->GetDataType();
     const bool isFp16 = inputDtype == ge::DT_FLOAT16;
@@ -206,23 +207,23 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     const int64_t *rawGLayoutAttr = context->GetAttrs()->GetAttrPointer<int64_t>(ATTR_RAW_G_LAYOUT);
     const int64_t rawGLayout = rawGLayoutAttr == nullptr ? 0 : *rawGLayoutAttr;
     OP_CHECK_IF(rawGLayout != 0 && rawGLayout != 1,
-                OP_LOGE(context->GetNodeName(), "raw_g_layout must be 0 (BHT) or 1 (BTH)."),
+                GDN_OP_LOGE(context->GetNodeName(), "raw_g_layout must be 0 (BHT) or 1 (BTH)."),
                 return ge::GRAPH_FAILED);
     const int64_t *qkvLayoutAttr = context->GetAttrs()->GetAttrPointer<int64_t>(ATTR_QKV_LAYOUT);
     const int64_t qkvLayout = qkvLayoutAttr == nullptr ? 0 : *qkvLayoutAttr;
     OP_CHECK_IF(qkvLayout != 0 && qkvLayout != 1,
-                OP_LOGE(context->GetNodeName(), "qkv_layout must be 0 (BHTD) or 1 (BTHD)."),
+                GDN_OP_LOGE(context->GetNodeName(), "qkv_layout must be 0 (BHTD) or 1 (BTHD)."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(qkvLayout == 1 && platform.GetCurNpuArch() != NpuArch::DAV_2201,
-                OP_LOGE(context->GetNodeName(), "Native token-major QKV requires DAV_2201."),
+                GDN_OP_LOGE(context->GetNodeName(), "Native token-major QKV requires DAV_2201."),
                 return ge::GRAPH_FAILED);
     const int64_t *oLayoutAttr = context->GetAttrs()->GetAttrPointer<int64_t>(ATTR_O_LAYOUT);
     const int64_t oLayout = oLayoutAttr == nullptr ? 0 : *oLayoutAttr;
     OP_CHECK_IF(oLayout != 0 && oLayout != 1,
-                OP_LOGE(context->GetNodeName(), "o_layout must be 0 (BHTV) or 1 (BTHV)."),
+                GDN_OP_LOGE(context->GetNodeName(), "o_layout must be 0 (BHTV) or 1 (BTHV)."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(oLayout == 1 && platform.GetCurNpuArch() != NpuArch::DAV_2201,
-                OP_LOGE(context->GetNodeName(), "Native token-major O requires DAV_2201."),
+                GDN_OP_LOGE(context->GetNodeName(), "Native token-major O requires DAV_2201."),
                 return ge::GRAPH_FAILED);
     const size_t headAxis = qkvLayout == 1 ? 2 : 1;
     const size_t tokenAxis = qkvLayout == 1 ? 1 : 2;
@@ -245,23 +246,23 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
                     batch <= 0 || heads <= 0 || tokens <= 0 || kDim != SUPPORTED_K_DIM ||
                     (vDim != SUPPORTED_V_DIM_128 && vDim != SUPPORTED_V_DIM_256) ||
                     valueHeads <= 0 || (valueHeads % heads) != 0,
-                OP_LOGE(context->GetNodeName(),
+                GDN_OP_LOGE(context->GetNodeName(),
                         "Phase 6 requires positive B/Hk/T, Hk divides Hv, K=128, and V=128/256; dense T may be arbitrary."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(!(qkvLayout == 1 ? IsShape(kShape, {batch, tokens, heads, kDim}) :
                                       IsShape(kShape, {batch, heads, tokens, kDim})),
-                OP_LOGE(context->GetNodeName(), "Phase 6 requires k to match q in [B,H,T,K]."),
+                GDN_OP_LOGE(context->GetNodeName(), "Phase 6 requires k to match q in [B,H,T,K]."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(!(qkvLayout == 1 ? IsShape(vShape, {batch, tokens, valueHeads, vDim}) :
                                       IsShape(vShape, {batch, valueHeads, tokens, vDim})),
-                OP_LOGE(context->GetNodeName(), "Phase 6 requires v=[B,Hv,T,V] with Hv divisible by Hk."),
+                GDN_OP_LOGE(context->GetNodeName(), "Phase 6 requires v=[B,Hv,T,V] with Hv divisible by Hk."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(!IsShape(betaShape, {batch, valueHeads, tokens}),
-                OP_LOGE(context->GetNodeName(), "Phase 6 requires beta=[B,Hv,T]."),
+                GDN_OP_LOGE(context->GetNodeName(), "Phase 6 requires beta=[B,Hv,T]."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF((rawGLayout == 0 && !IsShape(gShape, {batch, valueHeads, tokens})) ||
                     (rawGLayout == 1 && !IsShape(gShape, {batch, tokens, valueHeads})),
-                OP_LOGE(context->GetNodeName(),
+                GDN_OP_LOGE(context->GetNodeName(),
                         "Phase 6 raw_g layout contract is 0:[B,Hv,T] or 1:[B,T,Hv]."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(kDesc->GetDataType() != inputDtype ||
@@ -269,7 +270,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
                     aDesc->GetDataType() != inputDtype ||
                     betaDesc->GetDataType() != ge::DT_FLOAT ||
                     gDesc->GetDataType() != ge::DT_FLOAT,
-                OP_LOGE(context->GetNodeName(),
+                GDN_OP_LOGE(context->GetNodeName(),
                         "Phase 6 requires matching FP16/BF16 inputs/A and FP32 beta/g."),
                 return ge::GRAPH_FAILED);
 
@@ -286,7 +287,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
                                   cuShape->GetStorageShape().GetDimNum() != 1 ||
                                   cuShape->GetStorageShape().GetDim(0) < 2 ||
                                   !GetChunkCount(chunkShape, &varlenChunks))),
-                OP_LOGE(context->GetNodeName(),
+                GDN_OP_LOGE(context->GetNodeName(),
                         "Phase 6 requires chunk_size=64/128 and paired valid varlen metadata."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(rawGLayout == 1 &&
@@ -295,15 +296,15 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
                      (vDim != SUPPORTED_V_DIM_128 && vDim != SUPPORTED_V_DIM_256) ||
                      (*chunkSize != CHUNK_64 && *chunkSize != CHUNK_128) ||
                      (isVarlen && batch != 1)),
-                OP_LOGE(context->GetNodeName(),
+                GDN_OP_LOGE(context->GetNodeName(),
                         "raw_g_layout=1 requires DAV_2201, K=128, V=128/256, BT64/128, and varlen B=1; Hv uses tiled Stage P."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(rawGLayout == 1 && static_cast<uint64_t>(valueHeads) > MAX_PREPARE_HEADS,
-                OP_LOGE(context->GetNodeName(),
+                GDN_OP_LOGE(context->GetNodeName(),
                         "raw_g_layout=1 GM row gap exceeds DataCopyExtParams uint32 bytes; use BHT fallback."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(!IsShape(aShape, {batch, valueHeads, tokens, *chunkSize}),
-                OP_LOGE(context->GetNodeName(), "Phase 6 requires a_storage=[B,Hv,T,chunk_size]."),
+                GDN_OP_LOGE(context->GetNodeName(), "Phase 6 requires a_storage=[B,Hv,T,chunk_size]."),
                 return ge::GRAPH_FAILED);
     // A2 判定与实际 AIC/AIV 核数只计算一次：HO 预留判定与后续 ABC 布局复用。
     const bool useFp32Solve = platform.GetCurNpuArch() == NpuArch::DAV_2201;
@@ -356,13 +357,13 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     }
     OP_CHECK_IF(Tiling4ChunkGatedDeltaRuleFwdArch22StateOutput(context, hoPipelineReserved) !=
                     ge::GRAPH_SUCCESS,
-                OP_LOGE(context->GetNodeName(), "Reuse of the accepted Phase 5 suffix tiling failed."),
+                GDN_OP_LOGE(context->GetNodeName(), "Reuse of the accepted Phase 5 suffix tiling failed."),
                 return ge::GRAPH_FAILED);
 
     size_t *workspaceSizes = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspaceSizes);
     OP_CHECK_IF(workspaceSizes[0] < systemWorkspace,
-                OP_LOGE(context->GetNodeName(), "Phase 5 workspace is smaller than system workspace."),
+                GDN_OP_LOGE(context->GetNodeName(), "Phase 5 workspace is smaller than system workspace."),
                 return ge::GRAPH_FAILED);
 
     GDN::Arch22ChunkGatedDeltaRuleFwdTrailer trailer{};
@@ -422,7 +423,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     abc.totalTokens = isVarlen ? tokens : 0;
     OP_CHECK_IF(BuildAbcCubeTiling(abc.BT, abc.K, inputDtype,
                                    abc.cubeTilingData) != ge::GRAPH_SUCCESS,
-                OP_LOGE(context->GetNodeName(),
+                GDN_OP_LOGE(context->GetNodeName(),
                         "Failed to build the Phase 6 KKT Matmul tiling."),
                 return ge::GRAPH_FAILED);
     uint64_t workspaceOffset = AlignUp(workspaceSizes[0] - systemWorkspace, WORKSPACE_ALIGNMENT);
@@ -477,14 +478,14 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     // 回绕后的值当成功分配上报。
     uint64_t totalWorkspaceSize = 0;
     OP_CHECK_IF(AddOverflow(systemWorkspace, workspaceOffset, &totalWorkspaceSize),
-                OP_LOGE(context->GetNodeName(), "Phase 6 total workspace size wraps uint64."),
+                GDN_OP_LOGE(context->GetNodeName(), "Phase 6 total workspace size wraps uint64."),
                 return ge::GRAPH_FAILED);
     workspaceSizes[0] = totalWorkspaceSize;
 
     GdnMegaArch22FwdHTilingData hTiling;
     const uint64_t hTilingSize = hTiling.GetDataSize();
     OP_CHECK_IF(hTilingSize != sizeof(::GdnMegaArch22FwdHTilingData),
-                OP_LOGE(context->GetNodeName(),
+                GDN_OP_LOGE(context->GetNodeName(),
                         "FwdH host/kernel tiling size mismatch: host=%lu, kernel=%zu.",
                         hTilingSize, sizeof(::GdnMegaArch22FwdHTilingData)),
                 return ge::GRAPH_FAILED);
@@ -496,12 +497,12 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch22(gert::TilingContext *context
     OP_CHECK_NULL_WITH_CONTEXT(context, rawTiling);
     const uint64_t rawTilingSize = phase6TrailerOffset + sizeof(trailer);
     OP_CHECK_IF(rawTilingSize > rawTiling->GetCapacity(),
-                OP_LOGE(context->GetNodeName(), "Phase 6 combined tiling exceeds raw tiling capacity."),
+                GDN_OP_LOGE(context->GetNodeName(), "Phase 6 combined tiling exceeds raw tiling capacity."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(memcpy_s(static_cast<uint8_t *>(rawTiling->GetData()) + phase6TrailerOffset,
                          rawTiling->GetCapacity() - phase6TrailerOffset,
                          &trailer, sizeof(trailer)) != EOK,
-                OP_LOGE(context->GetNodeName(), "Serialize Phase 6 ABC trailer failed."),
+                GDN_OP_LOGE(context->GetNodeName(), "Serialize Phase 6 ABC trailer failed."),
                 return ge::GRAPH_FAILED);
     rawTiling->SetDataSize(rawTilingSize);
     context->SetTilingKey(rawGLayout == 1 ?

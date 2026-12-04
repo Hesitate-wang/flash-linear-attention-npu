@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  */
+#include "../../gdn_dfx_report.h"
 #include "../../../op_kernel/internal/operators/chunk_gated_delta_rule_fwd_h/op_host/chunk_gated_delta_rule_fwd_h_tiling.h"
 #include "../../../op_kernel/internal/operators/chunk_gated_delta_rule_fwd_h/op_host/chunk_gated_delta_rule_fwd_h_tiling_processor.h"
 #include "../../../op_kernel/internal/operators/chunk_fwd_o/op_kernel/chunk_fwd_o_struct.h"
@@ -136,14 +137,14 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(gert::TilingConte
     const auto *chunkShapePtr = context->GetOptionalInputShape(INPUT_CHUNK_INDICES);
     OP_CHECK_IF(!IsRank(qShapePtr, 4) || !IsRank(kShapePtr, 4) || !IsRank(vShapePtr, 4) ||
                     !IsRank(betaShapePtr, 3) || !IsRank(aShapePtr, 4) || !IsRank(gShapePtr, 3),
-                OP_LOGE(context->GetNodeName(), "q/k/v/A must be rank 4 and beta/g rank 3."),
+                GDN_OP_LOGE(context->GetNodeName(), "q/k/v/A must be rank 4 and beta/g rank 3."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF((cuShapePtr == nullptr) != (chunkShapePtr == nullptr),
-                OP_LOGE(context->GetNodeName(),
+                GDN_OP_LOGE(context->GetNodeName(),
                         "cu_seqlens and chunk_indices must be both present or both absent."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(cuShapePtr != nullptr && (!IsRank(cuShapePtr, 1) || !IsRank(chunkShapePtr, 1)),
-                OP_LOGE(context->GetNodeName(), "cu_seqlens and chunk_indices must be rank 1."),
+                GDN_OP_LOGE(context->GetNodeName(), "cu_seqlens and chunk_indices must be rank 1."),
                 return ge::GRAPH_FAILED);
 
     const gert::Shape qShape = qShapePtr->GetStorageShape();
@@ -160,29 +161,29 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(gert::TilingConte
     const int64_t vHeadDim = vShape.GetDim(DIM_CHANNEL);
 
     OP_CHECK_IF(batch <= 0 || kNumHead <= 0 || vNumHead <= 0 || seqlen <= 0,
-                OP_LOGE(context->GetNodeName(), "B/H/T dimensions must be positive."),
+                GDN_OP_LOGE(context->GetNodeName(), "B/H/T dimensions must be positive."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(kShape.GetDim(DIM_BATCH) != batch || kShape.GetDim(DIM_HEAD) != kNumHead ||
                     kShape.GetDim(DIM_TOKEN) != seqlen || kShape.GetDim(DIM_CHANNEL) != kHeadDim,
-                OP_LOGE(context->GetNodeName(), "q and k must have the same shape."),
+                GDN_OP_LOGE(context->GetNodeName(), "q and k must have the same shape."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(vShape.GetDim(DIM_BATCH) != batch || vShape.GetDim(DIM_TOKEN) != seqlen ||
                     betaShape.GetDim(0) != batch || betaShape.GetDim(1) != vNumHead ||
                     betaShape.GetDim(2) != seqlen || aShape.GetDim(DIM_BATCH) != batch ||
                     aShape.GetDim(DIM_HEAD) != vNumHead || aShape.GetDim(DIM_TOKEN) != seqlen ||
                     aShape.GetDim(DIM_CHANNEL) <= 0,
-                OP_LOGE(context->GetNodeName(), "v/beta/A must match q/k in B/T and value heads."),
+                GDN_OP_LOGE(context->GetNodeName(), "v/beta/A must match q/k in B/T and value heads."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(gShape.GetDim(0) != batch || gShape.GetDim(1) != vNumHead ||
                     gShape.GetDim(2) != seqlen,
-                OP_LOGE(context->GetNodeName(), "g must have shape [B,HV,T]."),
+                GDN_OP_LOGE(context->GetNodeName(), "g must have shape [B,HV,T]."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(vNumHead % kNumHead != 0,
-                OP_LOGE(context->GetNodeName(), "vNumHead must be divisible by kNumHead."),
+                GDN_OP_LOGE(context->GetNodeName(), "vNumHead must be divisible by kNumHead."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(kHeadDim != SUPPORTED_K ||
                     (vHeadDim != SUPPORTED_V128 && vHeadDim != SUPPORTED_V256),
-                OP_LOGE(context->GetNodeName(), "Phase 5 fused path supports K=128 and V=128/256."),
+                GDN_OP_LOGE(context->GetNodeName(), "Phase 5 fused path supports K=128 and V=128/256."),
                 return ge::GRAPH_FAILED);
 
     const auto *attrs = context->GetAttrs();
@@ -191,23 +192,23 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(gert::TilingConte
     const int64_t chunkSize = *(attrs->GetAttrPointer<int64_t>(ATTR_CHUNK_SIZE));
     const double scale = *(attrs->GetAttrPointer<double>(ATTR_SCALE));
     OP_CHECK_IF(chunkSize != CHUNK_64 && chunkSize != CHUNK_128,
-                OP_LOGE(context->GetNodeName(), "chunk_size must be 64 or 128."),
+                GDN_OP_LOGE(context->GetNodeName(), "chunk_size must be 64 or 128."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(aShape.GetDim(DIM_CHANNEL) != chunkSize,
-                OP_LOGE(context->GetNodeName(), "A last dimension must equal chunk_size."),
+                GDN_OP_LOGE(context->GetNodeName(), "A last dimension must equal chunk_size."),
                 return ge::GRAPH_FAILED);
 
     const bool isVarlen = cuShapePtr != nullptr;
     const int64_t tokenBatch = isVarlen ? cuShapePtr->GetStorageShape().GetDim(0) - 1 : 1;
     OP_CHECK_IF(tokenBatch <= 0 || (isVarlen && batch != 1),
-                OP_LOGE(context->GetNodeName(), "Varlen input requires physical B=1 and at least one sequence."),
+                GDN_OP_LOGE(context->GetNodeName(), "Varlen input requires physical B=1 and at least one sequence."),
                 return ge::GRAPH_FAILED);
     const int64_t totalChunks = isVarlen
                                     ? chunkShapePtr->GetStorageShape().GetDim(0) / 2
                                     : (seqlen + chunkSize - 1) / chunkSize;
     OP_CHECK_IF(totalChunks <= 0 ||
                     (isVarlen && chunkShapePtr->GetStorageShape().GetDim(0) % 2 != 0),
-                OP_LOGE(context->GetNodeName(), "chunk_indices must contain (seq,chunk) pairs."),
+                GDN_OP_LOGE(context->GetNodeName(), "chunk_indices must contain (seq,chunk) pairs."),
                 return ge::GRAPH_FAILED);
 
     const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
@@ -226,15 +227,15 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(gert::TilingConte
     OP_CHECK_NULL_WITH_CONTEXT(context, aDesc);
     OP_CHECK_NULL_WITH_CONTEXT(context, gDesc);
     OP_CHECK_IF(qDesc->GetDataType() != ge::DT_FLOAT16 && qDesc->GetDataType() != ge::DT_BF16,
-                OP_LOGE(context->GetNodeName(), "q/k/v must be float16 or bfloat16."),
+                GDN_OP_LOGE(context->GetNodeName(), "q/k/v must be float16 or bfloat16."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(kDesc->GetDataType() != qDesc->GetDataType() ||
                     vDesc->GetDataType() != qDesc->GetDataType() ||
                     aDesc->GetDataType() != qDesc->GetDataType(),
-                OP_LOGE(context->GetNodeName(), "q/k/v/A must use the same dtype."),
+                GDN_OP_LOGE(context->GetNodeName(), "q/k/v/A must use the same dtype."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(betaDesc->GetDataType() != ge::DT_FLOAT || gDesc->GetDataType() != ge::DT_FLOAT,
-                OP_LOGE(context->GetNodeName(), "Phase 5 fused path requires float32 beta and g."),
+                GDN_OP_LOGE(context->GetNodeName(), "Phase 5 fused path requires float32 beta and g."),
                 return ge::GRAPH_FAILED);
     const auto *initialDesc = context->GetOptionalInputDesc(INPUT_INITIAL_STATE);
     const bool useInitialState = initialDesc != nullptr;
@@ -243,7 +244,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(gert::TilingConte
     // shape.  The device later decides whether the actual non-empty task set
     // leaves a consumer suffix and at least two chunks to overlap.
     const bool hoLayoutEligible = GDN::HoPipelineLayoutEligible(
-        platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950,
+        platform.GetCurNpuArch() == NpuArch::DAV_3510,
         qDesc->GetDataType() == ge::DT_FLOAT16 ? GDN::HO_PIPELINE_DTYPE_FP16 :
             (qDesc->GetDataType() == ge::DT_BF16 ? GDN::HO_PIPELINE_DTYPE_BF16 : -1),
         kHeadDim, vHeadDim, chunkSize);
@@ -277,7 +278,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(gert::TilingConte
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, recomputeContext.ubSize);
     RecomputeWUFwdTilingProcessor recomputeProcessor(recomputeContext, recomputeTiling);
     OP_CHECK_IF(recomputeProcessor.Process() != ge::GRAPH_SUCCESS,
-                OP_LOGE(context->GetNodeName(), "RecomputeWUFwd tiling failed."),
+                GDN_OP_LOGE(context->GetNodeName(), "RecomputeWUFwd tiling failed."),
                 return ge::GRAPH_FAILED);
 
     ChunkGatedDeltaRuleFwdHTilingContext hContext{};
@@ -386,18 +387,18 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(gert::TilingConte
     auto *rawTiling = context->GetRawTilingData();
     OP_CHECK_NULL_WITH_CONTEXT(context, rawTiling);
     OP_CHECK_IF(rawTilingSize > rawTiling->GetCapacity(),
-                OP_LOGE(context->GetNodeName(), "Combined tiling data exceeds raw tiling capacity."),
+                GDN_OP_LOGE(context->GetNodeName(), "Combined tiling data exceeds raw tiling capacity."),
                 return ge::GRAPH_FAILED);
     void *rawData = rawTiling->GetData();
     OP_CHECK_IF(memset_s(rawData, rawTiling->GetCapacity(), 0, rawTilingSize) != EOK,
-                OP_LOGE(context->GetNodeName(), "Clear raw tiling data failed."),
+                GDN_OP_LOGE(context->GetNodeName(), "Clear raw tiling data failed."),
                 return ge::GRAPH_FAILED);
     hTiling.SaveToBuffer(rawData, rawTiling->GetCapacity());
     OP_CHECK_IF(memcpy_s(static_cast<uint8_t *>(rawData) + oTilingOffset,
                          rawTiling->GetCapacity() - oTilingOffset, &oTiling, sizeof(oTiling)) != EOK ||
                     memcpy_s(static_cast<uint8_t *>(rawData) + trailerOffset,
                              rawTiling->GetCapacity() - trailerOffset, &trailer, sizeof(trailer)) != EOK,
-                OP_LOGE(context->GetNodeName(), "Serialize combined tiling data failed."),
+                GDN_OP_LOGE(context->GetNodeName(), "Serialize combined tiling data failed."),
                 return ge::GRAPH_FAILED);
     rawTiling->SetDataSize(rawTilingSize);
 

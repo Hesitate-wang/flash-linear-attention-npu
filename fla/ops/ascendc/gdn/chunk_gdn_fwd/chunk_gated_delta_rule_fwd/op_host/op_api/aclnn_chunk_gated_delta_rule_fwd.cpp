@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  */
+#include "../gdn_dfx_report.h"
 #include "aclnn_chunk_gated_delta_rule_fwd.h"
 
 #include "chunk_gated_delta_rule_fwd.h"
@@ -251,7 +252,7 @@ static aclnnStatus CheckStateShape(const aclTensor *state, const char *name, int
         return ACLNN_SUCCESS;
     }
     const auto shape = state->GetViewShape();
-    CHECK_COND(shape.GetDimNum() == 4 && shape.GetDim(0) == seqNum && shape.GetDim(1) == hv &&
+    GDN_CHECK_COND(shape.GetDimNum() == 4 && shape.GetDim(0) == seqNum && shape.GetDim(1) == hv &&
                    shape.GetDim(2) == kDim && shape.GetDim(3) == vDim,
                ACLNN_ERR_PARAM_INVALID, "%s must have shape [seqNum,Hv,K,V].", name);
     return ACLNN_SUCCESS;
@@ -264,25 +265,25 @@ static aclnnStatus CheckMetadata(const ChunkGatedDeltaRuleFwdParams &params, int
     }
 
     const aclIntArray &cu = *params.cuSeqlensOptional;
-    CHECK_COND(cu.Size() >= 2, ACLNN_ERR_PARAM_INVALID,
+    GDN_CHECK_COND(cu.Size() >= 2, ACLNN_ERR_PARAM_INVALID,
                "cuSeqlens must contain at least [0,totalTokens].");
-    CHECK_COND(cu[0] == 0 && cu[cu.Size() - 1] == seqlen, ACLNN_ERR_PARAM_INVALID,
+    GDN_CHECK_COND(cu[0] == 0 && cu[cu.Size() - 1] == seqlen, ACLNN_ERR_PARAM_INVALID,
                "cuSeqlens must start at 0 and end at T.");
     for (size_t idx = 0; idx + 1 < cu.Size(); ++idx) {
-        CHECK_COND(cu[idx] <= cu[idx + 1], ACLNN_ERR_PARAM_INVALID,
+        GDN_CHECK_COND(cu[idx] <= cu[idx + 1], ACLNN_ERR_PARAM_INVALID,
                    "cuSeqlens must be nondecreasing.");
     }
 
     const aclIntArray &indices = *params.chunkIndicesOptional;
     const int64_t expectedChunks = ExpectedChunks(params, seqlen);
-    CHECK_COND(indices.Size() % 2 == 0 && static_cast<int64_t>(indices.Size() / 2) == expectedChunks,
+    GDN_CHECK_COND(indices.Size() % 2 == 0 && static_cast<int64_t>(indices.Size() / 2) == expectedChunks,
                ACLNN_ERR_PARAM_INVALID,
                "chunkIndices must contain one (seqId,localChunkId) pair per chunk.");
     size_t index = 0;
     for (size_t seq = 0; seq + 1 < cu.Size(); ++seq) {
         const int64_t seqChunks = (cu[seq + 1] - cu[seq] + params.chunkSize - 1) / params.chunkSize;
         for (int64_t localChunk = 0; localChunk < seqChunks; ++localChunk) {
-            CHECK_COND(indices[index] == static_cast<int64_t>(seq) && indices[index + 1] == localChunk,
+            GDN_CHECK_COND(indices[index] == static_cast<int64_t>(seq) && indices[index + 1] == localChunk,
                        ACLNN_ERR_PARAM_INVALID,
                        "chunkIndices must use canonical sequence-major order.");
             index += 2;
@@ -297,13 +298,13 @@ static aclnnStatus MakeContiguous(const aclTensor *&tensor, aclOpExecutor *execu
         return ACLNN_SUCCESS;
     }
     tensor = l0op::Contiguous(tensor, executor);
-    CHECK_RET(tensor != nullptr, ACLNN_ERR_INNER_NULLPTR);
+    GDN_CHECK_RET(tensor != nullptr, ACLNN_ERR_INNER_NULLPTR);
     return ACLNN_SUCCESS;
 }
 
 static aclnnStatus CheckRequiredInputs(const ChunkGatedDeltaRuleFwdParams &params)
 {
-    CHECK_COND(params.q != nullptr && params.k != nullptr && params.v != nullptr && params.g != nullptr &&
+    GDN_CHECK_COND(params.q != nullptr && params.k != nullptr && params.v != nullptr && params.g != nullptr &&
                    params.beta != nullptr && params.oOut != nullptr,
                ACLNN_ERR_PARAM_NULLPTR, "q/k/v/g/beta/oOut must not be nullptr.");
     return ACLNN_SUCCESS;
@@ -324,7 +325,7 @@ static aclnnStatus ViewCopyIfPresent(const aclTensor *src, const aclTensor *dst,
     if (dst == nullptr) {
         return ACLNN_SUCCESS;
     }
-    CHECK_RET(src != nullptr && l0op::ViewCopy(src, dst, executor) != nullptr, ACLNN_ERR_INNER_NULLPTR);
+    GDN_CHECK_RET(src != nullptr && l0op::ViewCopy(src, dst, executor) != nullptr, ACLNN_ERR_INNER_NULLPTR);
     return ACLNN_SUCCESS;
 }
 
@@ -337,8 +338,8 @@ static aclnnStatus ViewCopyIfPresent(const aclTensor *src, const aclTensor *dst,
 
 static aclnnStatus CheckRank(const aclTensor *tensor, size_t rank, const char *name)
 {
-    CHECK_COND(tensor != nullptr, ACLNN_ERR_PARAM_NULLPTR, "%s must not be nullptr.", name);
-    CHECK_COND(tensor->GetViewShape().GetDimNum() == rank, ACLNN_ERR_PARAM_INVALID,
+    GDN_CHECK_COND(tensor != nullptr, ACLNN_ERR_PARAM_NULLPTR, "%s must not be nullptr.", name);
+    GDN_CHECK_COND(tensor->GetViewShape().GetDimNum() == rank, ACLNN_ERR_PARAM_INVALID,
                "%s must be rank %zu.", name, rank);
     return ACLNN_SUCCESS;
 }
@@ -379,15 +380,15 @@ static aclnnStatus ResolveShapeInfo(const ChunkGatedDeltaRuleFwdParams &params, 
     } else if (std::strcmp(params.layout, "TND") == 0) {
         info.layout = GdnLayout::TND;
     } else {
-        CHECK_COND(false, ACLNN_ERR_PARAM_INVALID,
+        GDN_CHECK_COND(false, ACLNN_ERR_PARAM_INVALID,
                    "layout must be uppercase and one of BNSD, BSND, NTD or TND.");
     }
     info.isSequenceMajor = info.layout == GdnLayout::BSND || info.layout == GdnLayout::TND;
-    CHECK_COND(Rank(params.q) == 4 && Rank(params.k) == 4 && Rank(params.v) == 4 &&
+    GDN_CHECK_COND(Rank(params.q) == 4 && Rank(params.k) == 4 && Rank(params.v) == 4 &&
                    Rank(params.oOut) == 4 && Rank(params.g) == 3 && Rank(params.beta) == 3,
                ACLNN_ERR_PARAM_INVALID,
                "q/k/v/o must be rank 4 and g/beta must be rank 3.");
-    CHECK_COND(ShapeEqual(params.q->GetViewShape(), params.k->GetViewShape()),
+    GDN_CHECK_COND(ShapeEqual(params.q->GetViewShape(), params.k->GetViewShape()),
                ACLNN_ERR_PARAM_INVALID, "q and k must have identical shapes.");
 
     if (!info.isSequenceMajor) {
@@ -397,7 +398,7 @@ static aclnnStatus ResolveShapeInfo(const ChunkGatedDeltaRuleFwdParams &params, 
         info.kDim = Dim(params.q, 3);
         info.hv = Dim(params.v, 1);
         info.vDim = Dim(params.v, 3);
-        CHECK_COND(HasShape(params.v, {info.batch, info.hv, info.seqlen, info.vDim}),
+        GDN_CHECK_COND(HasShape(params.v, {info.batch, info.hv, info.seqlen, info.vDim}),
                    ACLNN_ERR_PARAM_INVALID, "BNSD/NTD expects v as [B,Hv,T,V].");
     } else {
         info.batch = Dim(params.q, 0);
@@ -406,12 +407,12 @@ static aclnnStatus ResolveShapeInfo(const ChunkGatedDeltaRuleFwdParams &params, 
         info.kDim = Dim(params.q, 3);
         info.hv = Dim(params.v, 2);
         info.vDim = Dim(params.v, 3);
-        CHECK_COND(HasShape(params.v, {info.batch, info.seqlen, info.hv, info.vDim}),
+        GDN_CHECK_COND(HasShape(params.v, {info.batch, info.seqlen, info.hv, info.vDim}),
                    ACLNN_ERR_PARAM_INVALID, "BSND/TND expects v as [B,T,Hv,V].");
     }
-    CHECK_COND(HasShape(params.oOut, {info.batch, info.seqlen, info.hv, info.vDim}),
+    GDN_CHECK_COND(HasShape(params.oOut, {info.batch, info.seqlen, info.hv, info.vDim}),
                ACLNN_ERR_PARAM_INVALID, "oOut must use BSND shape [B,T,Hv,V].");
-    CHECK_COND(HasShape(params.g, {info.batch, info.seqlen, info.hv}) &&
+    GDN_CHECK_COND(HasShape(params.g, {info.batch, info.seqlen, info.hv}) &&
                    HasShape(params.beta, {info.batch, info.seqlen, info.hv}),
                ACLNN_ERR_PARAM_INVALID, "g and beta must have shape [B,T,Hv].");
     return ACLNN_SUCCESS;
@@ -419,53 +420,53 @@ static aclnnStatus ResolveShapeInfo(const ChunkGatedDeltaRuleFwdParams &params, 
 
 static aclnnStatus CheckSupportedL2Contract(const ChunkGatedDeltaRuleFwdParams &params)
 {
-    CHECK_COND(params.layout != nullptr, ACLNN_ERR_PARAM_NULLPTR, "layout must not be nullptr.");
+    GDN_CHECK_COND(params.layout != nullptr, ACLNN_ERR_PARAM_NULLPTR, "layout must not be nullptr.");
     if (UsePreparePath(params)) {
-        CHECK_COND(IsAscend950(), ACLNN_ERR_PARAM_INVALID,
+        GDN_CHECK_COND(IsAscend950(), ACLNN_ERR_PARAM_INVALID,
                    "The prepare path is supported on Ascend950 only.");
-        CHECK_COND(std::strcmp(params.layout, "BNSD") == 0 || std::strcmp(params.layout, "BSND") == 0 ||
+        GDN_CHECK_COND(std::strcmp(params.layout, "BNSD") == 0 || std::strcmp(params.layout, "BSND") == 0 ||
                        std::strcmp(params.layout, "NTD") == 0 || std::strcmp(params.layout, "TND") == 0,
                    ACLNN_ERR_PARAM_INVALID,
                    "The Ascend950 prepare path supports BNSD, BSND, NTD and TND.");
-        CHECK_COND(params.useQkL2norm ||
+        GDN_CHECK_COND(params.useQkL2norm ||
                        (params.qHatOutOptional == nullptr && params.kHatOutOptional == nullptr &&
                         params.qRstdOutOptional == nullptr && params.kRstdOutOptional == nullptr),
                    ACLNN_ERR_PARAM_INVALID,
                    "Q/K L2Norm outputs must be omitted when useQkL2norm is false.");
         return ACLNN_SUCCESS;
     }
-    CHECK_COND(std::strcmp(params.layout, "BNSD") == 0 || std::strcmp(params.layout, "NTD") == 0 ||
+    GDN_CHECK_COND(std::strcmp(params.layout, "BNSD") == 0 || std::strcmp(params.layout, "NTD") == 0 ||
                    IsNativeQkvLayout(params),
                ACLNN_ERR_PARAM_INVALID, "This device does not support the requested QKV layout.");
-    CHECK_COND(params.qHatOutOptional == nullptr && params.kHatOutOptional == nullptr &&
+    GDN_CHECK_COND(params.qHatOutOptional == nullptr && params.kHatOutOptional == nullptr &&
                    params.qRstdOutOptional == nullptr && params.kRstdOutOptional == nullptr,
                ACLNN_ERR_PARAM_INVALID,
                "Q/K L2Norm intermediate outputs are reserved by the stable ABI but are not supported yet.");
-    CHECK_COND(params.betaEffOutOptional == nullptr, ACLNN_ERR_PARAM_INVALID,
+    GDN_CHECK_COND(params.betaEffOutOptional == nullptr, ACLNN_ERR_PARAM_INVALID,
                "betaEffOutOptional is reserved by the stable ABI but is not supported yet.");
-    CHECK_COND(params.hOutOptional == nullptr, ACLNN_ERR_PARAM_INVALID,
+    GDN_CHECK_COND(params.hOutOptional == nullptr, ACLNN_ERR_PARAM_INVALID,
                "hOutOptional is reserved by the stable ABI but is not supported yet.");
     return ACLNN_SUCCESS;
 }
 
 static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params)
 {
-    CHECK_COND(IsAscend950(), ACLNN_ERR_PARAM_INVALID,
+    GDN_CHECK_COND(IsAscend950(), ACLNN_ERR_PARAM_INVALID,
                "chunkSize=32 is supported on Ascend950 only.");
-    CHECK_COND(params.layout != nullptr &&
+    GDN_CHECK_COND(params.layout != nullptr &&
                    (std::strcmp(params.layout, "BNSD") == 0 ||
                     std::strcmp(params.layout, "BSND") == 0 ||
                     std::strcmp(params.layout, "NTD") == 0 ||
                     std::strcmp(params.layout, "TND") == 0),
                ACLNN_ERR_PARAM_INVALID,
                "chunkSize=32 supports BNSD, BSND, NTD and TND.");
-    CHECK_COND(!params.useExp2 && params.useQkL2norm,
+    GDN_CHECK_COND(!params.useExp2 && params.useQkL2norm,
                ACLNN_ERR_PARAM_INVALID,
                "chunkSize=32 requires useExp2=false and useQkL2norm=true.");
-    CHECK_COND(params.aLogOptional == nullptr && params.dtBiasOptional == nullptr,
+    GDN_CHECK_COND(params.aLogOptional == nullptr && params.dtBiasOptional == nullptr,
                ACLNN_ERR_PARAM_INVALID,
                "chunkSize=32 does not support aLog or dtBias.");
-    CHECK_COND(Rank(params.q) == 4 && Rank(params.k) == 4 &&
+    GDN_CHECK_COND(Rank(params.q) == 4 && Rank(params.k) == 4 &&
                    Rank(params.v) == 4 && Rank(params.oOut) == 4 &&
                    Rank(params.g) == 3 && Rank(params.beta) == 3,
                ACLNN_ERR_PARAM_INVALID,
@@ -479,12 +480,12 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
     const int64_t keyDim = Dim(params.q, 3);
     const int64_t valueHeads = sequenceMajor ? Dim(params.v, 2) : Dim(params.v, 1);
     const int64_t valueDim = Dim(params.v, 3);
-    CHECK_COND(batch > 0 && keyHeads > 0 && valueHeads > 0 && tokens > 0 &&
+    GDN_CHECK_COND(batch > 0 && keyHeads > 0 && valueHeads > 0 && tokens > 0 &&
                    valueHeads % keyHeads == 0 &&
                    keyDim == HEAD_DIM_128 && valueDim == HEAD_DIM_128,
                ACLNN_ERR_PARAM_INVALID,
                "chunkSize=32 requires positive B/H/T, Hv divisible by Hk, and K=V=128.");
-    CHECK_COND((sequenceMajor
+    GDN_CHECK_COND((sequenceMajor
                     ? (HasShape(params.k, {batch, tokens, keyHeads, keyDim}) &&
                        HasShape(params.v, {batch, tokens, valueHeads, valueDim}))
                     : (HasShape(params.k, {batch, keyHeads, tokens, keyDim}) &&
@@ -496,7 +497,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
                "chunkSize=32 expects q/k/v in the requested layout, g/beta as [B,T,Hv], "
                "and o as BSND [B,T,Hv,V].");
 
-    CHECK_COND(params.q->GetDataType() == DataType::DT_BF16 &&
+    GDN_CHECK_COND(params.q->GetDataType() == DataType::DT_BF16 &&
                    params.k->GetDataType() == DataType::DT_BF16 &&
                    params.v->GetDataType() == DataType::DT_BF16 &&
                    params.beta->GetDataType() == DataType::DT_BF16 &&
@@ -504,30 +505,30 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
                    params.oOut->GetDataType() == DataType::DT_BF16,
                ACLNN_ERR_PARAM_INVALID,
                "chunkSize=32 requires BF16 q/k/v/beta/oOut and FP32 g.");
-    CHECK_COND(std::isfinite(params.scale), ACLNN_ERR_PARAM_INVALID,
+    GDN_CHECK_COND(std::isfinite(params.scale), ACLNN_ERR_PARAM_INVALID,
                "chunkSize=32 requires a finite scale.");
-    CHECK_COND((params.cuSeqlensOptional == nullptr) ==
+    GDN_CHECK_COND((params.cuSeqlensOptional == nullptr) ==
                    (params.chunkIndicesOptional == nullptr),
                ACLNN_ERR_PARAM_INVALID,
                "cuSeqlens and chunkIndices must be both present or both absent.");
-    CHECK_COND(params.cuSeqlensOptional == nullptr || batch == 1,
+    GDN_CHECK_COND(params.cuSeqlensOptional == nullptr || batch == 1,
                ACLNN_ERR_PARAM_INVALID,
                "chunkSize=32 varlen input requires physical B=1.");
-    CHECK_RET(CheckMetadata(params, tokens) == ACLNN_SUCCESS,
+    GDN_CHECK_RET(CheckMetadata(params, tokens) == ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
 
     const int64_t seqNum = SeqNum(params, batch);
     const int64_t stateDim0 = params.stateVFirst ? valueDim : keyDim;
     const int64_t stateDim1 = params.stateVFirst ? keyDim : valueDim;
-    CHECK_RET(CheckStateShape(params.initialStateOptional, "initialState", seqNum,
+    GDN_CHECK_RET(CheckStateShape(params.initialStateOptional, "initialState", seqNum,
                               valueHeads, stateDim0, stateDim1) == ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
-    CHECK_RET(CheckStateShape(params.finalStateOutOptional, "finalStateOut", seqNum,
+    GDN_CHECK_RET(CheckStateShape(params.finalStateOutOptional, "finalStateOut", seqNum,
                               valueHeads, stateDim0, stateDim1) == ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
     if (params.initialStateOptional != nullptr) {
         const DataType stateDtype = params.initialStateOptional->GetDataType();
-        CHECK_COND(stateDtype == DataType::DT_BF16 || stateDtype == DataType::DT_FLOAT,
+        GDN_CHECK_COND(stateDtype == DataType::DT_BF16 || stateDtype == DataType::DT_FLOAT,
                    ACLNN_ERR_PARAM_INVALID,
                    "chunkSize=32 initialState must be BF16 or FP32.");
     }
@@ -535,20 +536,20 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
         const bool finalFp32 = params.initialStateOptional == nullptr ||
                                params.initialStateOptional->GetDataType() == DataType::DT_FLOAT;
         const DataType expect = finalFp32 ? DataType::DT_FLOAT : DataType::DT_BF16;
-        CHECK_COND(params.finalStateOutOptional->GetDataType() == expect,
+        GDN_CHECK_COND(params.finalStateOutOptional->GetDataType() == expect,
                    ACLNN_ERR_PARAM_INVALID,
                    "chunkSize=32 finalStateOut is FP32 when initialState is absent or FP32, "
                    "and BF16 when initialState is BF16.");
     }
     // Match upstream/main's chunk32 optional-output contract.
-    CHECK_COND((params.gCumsumOutOptional == nullptr) == (params.aOutOptional == nullptr),
+    GDN_CHECK_COND((params.gCumsumOutOptional == nullptr) == (params.aOutOptional == nullptr),
                ACLNN_ERR_PARAM_INVALID,
                "chunkSize=32 g_cumsum and A must be provided together.");
     const bool anyL2 = params.qHatOutOptional != nullptr || params.kHatOutOptional != nullptr ||
                        params.qRstdOutOptional != nullptr || params.kRstdOutOptional != nullptr;
     const bool allL2 = params.qHatOutOptional != nullptr && params.kHatOutOptional != nullptr &&
                        params.qRstdOutOptional != nullptr && params.kRstdOutOptional != nullptr;
-    CHECK_COND(!anyL2 || allL2, ACLNN_ERR_PARAM_INVALID,
+    GDN_CHECK_COND(!anyL2 || allL2, ACLNN_ERR_PARAM_INVALID,
                "chunkSize=32 L2 outputs must be provided together.");
     if (anyL2) {
         const bool hatShape = sequenceMajor
@@ -556,7 +557,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
                                         HasShape(params.kHatOutOptional, {batch, tokens, keyHeads, keyDim})
                                   : HasShape(params.qHatOutOptional, {batch, keyHeads, tokens, keyDim}) &&
                                         HasShape(params.kHatOutOptional, {batch, keyHeads, tokens, keyDim});
-        CHECK_COND(hatShape &&
+        GDN_CHECK_COND(hatShape &&
                        HasShape(params.qRstdOutOptional, {batch, keyHeads, tokens}) &&
                        HasShape(params.kRstdOutOptional, {batch, keyHeads, tokens}) &&
                        params.qHatOutOptional->GetDataType() == DataType::DT_BF16 &&
@@ -566,11 +567,11 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
                    ACLNN_ERR_PARAM_INVALID,
                    "chunkSize=32 hats match q/k and rstd is FP32 [B,Hk,T].");
     }
-    CHECK_COND(params.betaEffOutOptional == nullptr ||
+    GDN_CHECK_COND(params.betaEffOutOptional == nullptr ||
                    (HasShape(params.betaEffOutOptional, {batch, tokens, valueHeads}) &&
                     params.betaEffOutOptional->GetDataType() == DataType::DT_FLOAT),
                ACLNN_ERR_PARAM_INVALID, "chunkSize=32 beta_eff is FP32 [B,T,Hv].");
-    CHECK_COND(params.hOutOptional == nullptr ||
+    GDN_CHECK_COND(params.hOutOptional == nullptr ||
                    (Rank(params.hOutOptional) == 5 &&
                     Dim(params.hOutOptional, 0) == batch &&
                     Dim(params.hOutOptional, 1) == ExpectedChunks(params, tokens) &&
@@ -581,7 +582,7 @@ static aclnnStatus CheckChunk32Params(const ChunkGatedDeltaRuleFwdParams &params
                ACLNN_ERR_PARAM_INVALID,
                "chunkSize=32 h is BF16 [B,NT,Hv,128,128].");
     if (params.gCumsumOutOptional != nullptr) {
-        CHECK_COND(HasShape(params.gCumsumOutOptional, {batch, tokens, valueHeads}) &&
+        GDN_CHECK_COND(HasShape(params.gCumsumOutOptional, {batch, tokens, valueHeads}) &&
                        params.gCumsumOutOptional->GetDataType() == DataType::DT_FLOAT &&
                        HasShape(params.aOutOptional, {batch, valueHeads, tokens,
                                                       CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32}) &&
@@ -599,66 +600,66 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
         return supportedContractStatus;
     }
     GdnShapeInfo info;
-    CHECK_RET(ResolveShapeInfo(params, info) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
+    GDN_CHECK_RET(ResolveShapeInfo(params, info) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
     const size_t qkvRank = 4;
     const size_t scalarRank = 3;
-    CHECK_RET(CheckOptionalRank(params.gCumsumOutOptional, scalarRank, "gCumsumOutOptional") == ACLNN_SUCCESS,
+    GDN_CHECK_RET(CheckOptionalRank(params.gCumsumOutOptional, scalarRank, "gCumsumOutOptional") == ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
-    CHECK_RET(CheckOptionalRank(params.aOutOptional, qkvRank, "aOutOptional") == ACLNN_SUCCESS,
+    GDN_CHECK_RET(CheckOptionalRank(params.aOutOptional, qkvRank, "aOutOptional") == ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
-    CHECK_RET(CheckOptionalRank(params.qHatOutOptional, qkvRank, "qHatOutOptional") == ACLNN_SUCCESS,
+    GDN_CHECK_RET(CheckOptionalRank(params.qHatOutOptional, qkvRank, "qHatOutOptional") == ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
-    CHECK_RET(CheckOptionalRank(params.kHatOutOptional, qkvRank, "kHatOutOptional") == ACLNN_SUCCESS,
+    GDN_CHECK_RET(CheckOptionalRank(params.kHatOutOptional, qkvRank, "kHatOutOptional") == ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
-    CHECK_RET(CheckOptionalRank(params.qRstdOutOptional, scalarRank, "qRstdOutOptional") == ACLNN_SUCCESS,
+    GDN_CHECK_RET(CheckOptionalRank(params.qRstdOutOptional, scalarRank, "qRstdOutOptional") == ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
-    CHECK_RET(CheckOptionalRank(params.kRstdOutOptional, scalarRank, "kRstdOutOptional") == ACLNN_SUCCESS,
+    GDN_CHECK_RET(CheckOptionalRank(params.kRstdOutOptional, scalarRank, "kRstdOutOptional") == ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
-    CHECK_RET(CheckOptionalRank(params.betaEffOutOptional, scalarRank, "betaEffOutOptional") == ACLNN_SUCCESS,
+    GDN_CHECK_RET(CheckOptionalRank(params.betaEffOutOptional, scalarRank, "betaEffOutOptional") == ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
-    CHECK_RET(CheckOptionalRank(params.hOutOptional, 5, "hOutOptional") == ACLNN_SUCCESS,
+    GDN_CHECK_RET(CheckOptionalRank(params.hOutOptional, 5, "hOutOptional") == ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
 
     const int64_t chunks = ExpectedChunks(params, info.seqlen);
-    CHECK_COND(info.batch > 0 && info.hq > 0 && info.hv > 0 && info.seqlen > 0,
+    GDN_CHECK_COND(info.batch > 0 && info.hq > 0 && info.hv > 0 && info.seqlen > 0,
                ACLNN_ERR_PARAM_INVALID, "B/H/T dimensions must be positive.");
-    CHECK_COND(info.hv % info.hq == 0, ACLNN_ERR_PARAM_INVALID,
+    GDN_CHECK_COND(info.hv % info.hq == 0, ACLNN_ERR_PARAM_INVALID,
                "Phase 6 GVA requires Hv divisible by Hk.");
-    CHECK_COND(info.kDim == HEAD_DIM_128 &&
+    GDN_CHECK_COND(info.kDim == HEAD_DIM_128 &&
                    (info.vDim == HEAD_DIM_128 ||
                     info.vDim == CHUNK_GATED_DELTA_RULE_FWD_V256),
                ACLNN_ERR_PARAM_INVALID,
                "The Phase 6 composite GDN core supports K=128 and V=128/256.");
     if (params.gCumsumOutOptional != nullptr) {
-        CHECK_COND(ShapeEqual(params.gCumsumOutOptional->GetViewShape(), params.g->GetViewShape()),
+        GDN_CHECK_COND(ShapeEqual(params.gCumsumOutOptional->GetViewShape(), params.g->GetViewShape()),
                    ACLNN_ERR_PARAM_INVALID, "gCumsumOutOptional shape must match g.");
     }
     if (params.aOutOptional != nullptr) {
         const bool valid = HasShape(params.aOutOptional,
                                     {info.batch, info.hv, info.seqlen, params.chunkSize});
-        CHECK_COND(valid, ACLNN_ERR_PARAM_INVALID,
+        GDN_CHECK_COND(valid, ACLNN_ERR_PARAM_INVALID,
                    "aOutOptional must use head-major [B,Hv,T,chunkSize].");
     }
     if (params.qHatOutOptional != nullptr) {
-        CHECK_COND(ShapeEqual(params.qHatOutOptional->GetViewShape(), params.q->GetViewShape()),
+        GDN_CHECK_COND(ShapeEqual(params.qHatOutOptional->GetViewShape(), params.q->GetViewShape()),
                    ACLNN_ERR_PARAM_INVALID,
                    "qHatOutOptional shape must match q.");
     }
     if (params.kHatOutOptional != nullptr) {
-        CHECK_COND(ShapeEqual(params.kHatOutOptional->GetViewShape(), params.k->GetViewShape()),
+        GDN_CHECK_COND(ShapeEqual(params.kHatOutOptional->GetViewShape(), params.k->GetViewShape()),
                    ACLNN_ERR_PARAM_INVALID,
                    "kHatOutOptional shape must match k.");
     }
     if (params.qRstdOutOptional != nullptr) {
         const bool valid = HasShape(params.qRstdOutOptional, {info.batch, info.hq, info.seqlen});
-        CHECK_COND(valid, ACLNN_ERR_PARAM_INVALID, "qRstdOutOptional must have shape [B,Hk,T].");
+        GDN_CHECK_COND(valid, ACLNN_ERR_PARAM_INVALID, "qRstdOutOptional must have shape [B,Hk,T].");
     }
     if (params.kRstdOutOptional != nullptr) {
         const bool valid = HasShape(params.kRstdOutOptional, {info.batch, info.hq, info.seqlen});
-        CHECK_COND(valid, ACLNN_ERR_PARAM_INVALID, "kRstdOutOptional must have shape [B,Hk,T].");
+        GDN_CHECK_COND(valid, ACLNN_ERR_PARAM_INVALID, "kRstdOutOptional must have shape [B,Hk,T].");
     }
     if (params.betaEffOutOptional != nullptr) {
-        CHECK_COND(ShapeEqual(params.betaEffOutOptional->GetViewShape(), params.beta->GetViewShape()),
+        GDN_CHECK_COND(ShapeEqual(params.betaEffOutOptional->GetViewShape(), params.beta->GetViewShape()),
                    ACLNN_ERR_PARAM_INVALID, "betaEffOutOptional shape must match beta.");
     }
     if (params.hOutOptional != nullptr) {
@@ -666,48 +667,48 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
         const int64_t stateDim1 = params.stateVFirst ? info.kDim : info.vDim;
         const bool valid = HasShape(params.hOutOptional,
                                     {info.batch, chunks, info.hv, stateDim0, stateDim1});
-        CHECK_COND(valid, ACLNN_ERR_PARAM_INVALID,
+        GDN_CHECK_COND(valid, ACLNN_ERR_PARAM_INVALID,
                    "hOutOptional shape must match stateVFirst.");
     }
-    CHECK_COND(params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 ||
+    GDN_CHECK_COND(params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 ||
                    params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_128,
                ACLNN_ERR_PARAM_INVALID, "chunkSize must be 64 or 128.");
-    CHECK_COND((params.cuSeqlensOptional == nullptr) == (params.chunkIndicesOptional == nullptr),
+    GDN_CHECK_COND((params.cuSeqlensOptional == nullptr) == (params.chunkIndicesOptional == nullptr),
                ACLNN_ERR_PARAM_INVALID, "cuSeqlens and chunkIndices must be both present or both absent.");
-    CHECK_COND(params.cuSeqlensOptional == nullptr || info.batch == 1, ACLNN_ERR_PARAM_INVALID,
+    GDN_CHECK_COND(params.cuSeqlensOptional == nullptr || info.batch == 1, ACLNN_ERR_PARAM_INVALID,
                "varlen rank-4 input requires physical B=1.");
-    CHECK_RET(CheckMetadata(params, info.seqlen) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
+    GDN_CHECK_RET(CheckMetadata(params, info.seqlen) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
 
     const int64_t seqNum = SeqNum(params, info.batch);
     const int64_t stateDim0 = params.stateVFirst ? info.vDim : info.kDim;
     const int64_t stateDim1 = params.stateVFirst ? info.kDim : info.vDim;
-    CHECK_RET(CheckStateShape(params.initialStateOptional, "initialState", seqNum, info.hv, stateDim0, stateDim1) ==
+    GDN_CHECK_RET(CheckStateShape(params.initialStateOptional, "initialState", seqNum, info.hv, stateDim0, stateDim1) ==
                   ACLNN_SUCCESS,
               ACLNN_ERR_PARAM_INVALID);
     if (params.finalStateOutOptional != nullptr) {
-        CHECK_RET(CheckStateShape(params.finalStateOutOptional, "finalStateOut", seqNum, info.hv,
+        GDN_CHECK_RET(CheckStateShape(params.finalStateOutOptional, "finalStateOut", seqNum, info.hv,
                                   stateDim0, stateDim1) ==
                       ACLNN_SUCCESS,
                   ACLNN_ERR_PARAM_INVALID);
     }
 
     const DataType dtype = params.q->GetDataType();
-    CHECK_COND(dtype == DataType::DT_FLOAT16 || dtype == DataType::DT_BF16,
+    GDN_CHECK_COND(dtype == DataType::DT_FLOAT16 || dtype == DataType::DT_BF16,
                ACLNN_ERR_PARAM_INVALID, "q/k/v must be float16 or bfloat16.");
-    CHECK_COND(params.k->GetDataType() == dtype && params.v->GetDataType() == dtype &&
+    GDN_CHECK_COND(params.k->GetDataType() == dtype && params.v->GetDataType() == dtype &&
                    params.oOut->GetDataType() == dtype &&
                    (params.aOutOptional == nullptr || params.aOutOptional->GetDataType() == dtype),
                ACLNN_ERR_PARAM_INVALID, "q/k/v/oOut/aOutOptional must have the same dtype.");
-    CHECK_COND((params.beta->GetDataType() == DataType::DT_FLOAT || params.beta->GetDataType() == dtype) &&
+    GDN_CHECK_COND((params.beta->GetDataType() == DataType::DT_FLOAT || params.beta->GetDataType() == dtype) &&
                    (params.g->GetDataType() == DataType::DT_FLOAT || params.g->GetDataType() == dtype),
                ACLNN_ERR_PARAM_INVALID, "g and beta must be float32 or match q/k/v.");
-    CHECK_COND(params.gCumsumOutOptional == nullptr || params.gCumsumOutOptional->GetDataType() == DataType::DT_FLOAT,
+    GDN_CHECK_COND(params.gCumsumOutOptional == nullptr || params.gCumsumOutOptional->GetDataType() == DataType::DT_FLOAT,
                ACLNN_ERR_PARAM_INVALID, "gCumsumOutOptional must be float32.");
-    CHECK_COND((params.qHatOutOptional == nullptr || params.qHatOutOptional->GetDataType() == dtype) &&
+    GDN_CHECK_COND((params.qHatOutOptional == nullptr || params.qHatOutOptional->GetDataType() == dtype) &&
                    (params.kHatOutOptional == nullptr || params.kHatOutOptional->GetDataType() == dtype) &&
                    (params.hOutOptional == nullptr || params.hOutOptional->GetDataType() == dtype),
                ACLNN_ERR_PARAM_INVALID, "qHatOutOptional/kHatOutOptional/hOutOptional must match q dtype.");
-    CHECK_COND((params.qRstdOutOptional == nullptr ||
+    GDN_CHECK_COND((params.qRstdOutOptional == nullptr ||
                     params.qRstdOutOptional->GetDataType() == DataType::DT_FLOAT) &&
                    (params.kRstdOutOptional == nullptr ||
                     params.kRstdOutOptional->GetDataType() == DataType::DT_FLOAT) &&
@@ -715,21 +716,21 @@ static aclnnStatus CheckParams(const ChunkGatedDeltaRuleFwdParams &params)
                     params.betaEffOutOptional->GetDataType() == DataType::DT_FLOAT),
                ACLNN_ERR_PARAM_INVALID, "qRstdOutOptional/kRstdOutOptional/betaEffOutOptional must be float32.");
     if (UsePreparePath(params)) {
-        CHECK_COND(dtype == DataType::DT_BF16 && info.vDim == HEAD_DIM_128 &&
+        GDN_CHECK_COND(dtype == DataType::DT_BF16 && info.vDim == HEAD_DIM_128 &&
                        params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_64 && info.hv / info.hq <= 4,
                    ACLNN_ERR_PARAM_INVALID,
                    "Ascend950 prepare path requires BF16, K=V=128, chunkSize=64 and Hv/Hk in {1,2,3,4}.");
     }
     if (params.initialStateOptional != nullptr) {
         const DataType stateDtype = params.initialStateOptional->GetDataType();
-        CHECK_COND(stateDtype == DataType::DT_FLOAT || stateDtype == dtype, ACLNN_ERR_PARAM_INVALID,
+        GDN_CHECK_COND(stateDtype == DataType::DT_FLOAT || stateDtype == dtype, ACLNN_ERR_PARAM_INVALID,
                    "initialState dtype must be float32 or match q/k/v.");
     }
     if (params.finalStateOutOptional != nullptr) {
         const DataType expectedStateDtype = params.initialStateOptional == nullptr
                                                 ? DataType::DT_FLOAT
                                                 : params.initialStateOptional->GetDataType();
-        CHECK_COND(params.finalStateOutOptional->GetDataType() == expectedStateDtype,
+        GDN_CHECK_COND(params.finalStateOutOptional->GetDataType() == expectedStateDtype,
                    ACLNN_ERR_PARAM_INVALID,
                    "finalStateOut dtype must match initialState, or be float32 when initialState is absent.");
     }
@@ -775,11 +776,11 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         useQkL2norm, allowNegEigval, stateVFirst, oOut, finalStateOutOptional, qHatOutOptional,
         kHatOutOptional, qRstdOutOptional, kRstdOutOptional, betaEffOutOptional,
         gCumsumOutOptional, aOutOptional, hOutOptional};
-    CHECK_COND(workspaceSize != nullptr && executor != nullptr, ACLNN_ERR_PARAM_NULLPTR,
+    GDN_CHECK_COND(workspaceSize != nullptr && executor != nullptr, ACLNN_ERR_PARAM_NULLPTR,
                "workspaceSize and executor must not be nullptr.");
-    CHECK_RET(CheckRequiredInputs(params) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_NULLPTR);
+    GDN_CHECK_RET(CheckRequiredInputs(params) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_NULLPTR);
     auto uniqueExecutor = CREATE_EXECUTOR();
-    CHECK_RET(uniqueExecutor.get() != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
+    GDN_CHECK_RET(uniqueExecutor.get() != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
     auto executorPtr = uniqueExecutor.get();
     if (CheckZeroShape(params, workspaceSize) != ACLNN_SUCCESS) {
         uniqueExecutor.ReleaseTo(executor);
@@ -789,14 +790,14 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         params.chunkSize == CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32;
     const aclnnStatus paramStatus =
         useChunk32 ? CheckChunk32Params(params) : CheckParams(params);
-    CHECK_RET(paramStatus == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
+    GDN_CHECK_RET(paramStatus == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
 
-    CHECK_RET(MakeContiguous(params.q, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
-    CHECK_RET(MakeContiguous(params.k, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
-    CHECK_RET(MakeContiguous(params.v, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
-    CHECK_RET(MakeContiguous(params.g, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
-    CHECK_RET(MakeContiguous(params.beta, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
-    CHECK_RET(MakeContiguous(params.initialStateOptional, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
+    GDN_CHECK_RET(MakeContiguous(params.q, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
+    GDN_CHECK_RET(MakeContiguous(params.k, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
+    GDN_CHECK_RET(MakeContiguous(params.v, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
+    GDN_CHECK_RET(MakeContiguous(params.g, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
+    GDN_CHECK_RET(MakeContiguous(params.beta, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
+    GDN_CHECK_RET(MakeContiguous(params.initialStateOptional, executorPtr) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
 
     if (useChunk32) {
         // Main chunk32 consumes head-major q/k/v and BHT g/beta, and writes BSND o.
@@ -882,19 +883,19 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
         if (exportL2 && sequenceMajor) {
             const aclTensor *qHatPublic = TransposeContiguous(qHatHead, {0, 2, 1, 3}, executorPtr);
             const aclTensor *kHatPublic = TransposeContiguous(kHatHead, {0, 2, 1, 3}, executorPtr);
-            CHECK_RET(ViewCopyIfPresent(qHatPublic, params.qHatOutOptional, executorPtr) == ACLNN_SUCCESS,
+            GDN_CHECK_RET(ViewCopyIfPresent(qHatPublic, params.qHatOutOptional, executorPtr) == ACLNN_SUCCESS,
                       ACLNN_ERR_INNER_NULLPTR);
-            CHECK_RET(ViewCopyIfPresent(kHatPublic, params.kHatOutOptional, executorPtr) == ACLNN_SUCCESS,
+            GDN_CHECK_RET(ViewCopyIfPresent(kHatPublic, params.kHatOutOptional, executorPtr) == ACLNN_SUCCESS,
                       ACLNN_ERR_INNER_NULLPTR);
         }
         if (exportGA) {
             const aclTensor *gPublic = TransposeContiguous(gCumsumArg, {0, 2, 1}, executorPtr);
-            CHECK_RET(ViewCopyIfPresent(gPublic, params.gCumsumOutOptional, executorPtr) == ACLNN_SUCCESS,
+            GDN_CHECK_RET(ViewCopyIfPresent(gPublic, params.gCumsumOutOptional, executorPtr) == ACLNN_SUCCESS,
                       ACLNN_ERR_INNER_NULLPTR);
         }
         if (exportBeta) {
             const aclTensor *betaPublic = TransposeContiguous(betaArg, {0, 2, 1}, executorPtr);
-            CHECK_RET(ViewCopyIfPresent(betaPublic, params.betaEffOutOptional, executorPtr) == ACLNN_SUCCESS,
+            GDN_CHECK_RET(ViewCopyIfPresent(betaPublic, params.betaEffOutOptional, executorPtr) == ACLNN_SUCCESS,
                       ACLNN_ERR_INNER_NULLPTR);
         }
 
@@ -904,7 +905,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
     }
 
     GdnShapeInfo info;
-    CHECK_RET(ResolveShapeInfo(params, info) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
+    GDN_CHECK_RET(ResolveShapeInfo(params, info) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
     const int64_t batch = info.batch;
     const int64_t hq = info.hq;
     const int64_t hv = info.hv;
@@ -1023,7 +1024,7 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             if (info.isSequenceMajor) {
                 qHatExport = TransposeContiguous(qHatExport, {0, 2, 1, 3}, executorPtr);
             }
-            CHECK_RET(ViewCopyIfPresent(qHatExport, params.qHatOutOptional, executorPtr) == ACLNN_SUCCESS,
+            GDN_CHECK_RET(ViewCopyIfPresent(qHatExport, params.qHatOutOptional, executorPtr) == ACLNN_SUCCESS,
                       ACLNN_ERR_INNER_NULLPTR);
         }
         if (params.kHatOutOptional != nullptr) {
@@ -1031,33 +1032,33 @@ static aclnnStatus ChunkGatedDeltaRuleFwdGetWorkspaceSizeImpl(
             if (info.isSequenceMajor) {
                 kHatExport = TransposeContiguous(kHatExport, {0, 2, 1, 3}, executorPtr);
             }
-            CHECK_RET(ViewCopyIfPresent(kHatExport, params.kHatOutOptional, executorPtr) == ACLNN_SUCCESS,
+            GDN_CHECK_RET(ViewCopyIfPresent(kHatExport, params.kHatOutOptional, executorPtr) == ACLNN_SUCCESS,
                       ACLNN_ERR_INNER_NULLPTR);
         }
         if (params.qRstdOutOptional != nullptr) {
-            CHECK_RET(ViewCopyIfPresent(qRstd, params.qRstdOutOptional, executorPtr) == ACLNN_SUCCESS,
+            GDN_CHECK_RET(ViewCopyIfPresent(qRstd, params.qRstdOutOptional, executorPtr) == ACLNN_SUCCESS,
                       ACLNN_ERR_INNER_NULLPTR);
         }
         if (params.kRstdOutOptional != nullptr) {
-            CHECK_RET(ViewCopyIfPresent(kRstd, params.kRstdOutOptional, executorPtr) == ACLNN_SUCCESS,
+            GDN_CHECK_RET(ViewCopyIfPresent(kRstd, params.kRstdOutOptional, executorPtr) == ACLNN_SUCCESS,
                       ACLNN_ERR_INNER_NULLPTR);
         }
         const aclTensor *aExport = a;
         const aclTensor *hExport = h;
-        CHECK_RET(ViewCopyIfPresent(aExport, params.aOutOptional, executorPtr) == ACLNN_SUCCESS,
+        GDN_CHECK_RET(ViewCopyIfPresent(aExport, params.aOutOptional, executorPtr) == ACLNN_SUCCESS,
                   ACLNN_ERR_INNER_NULLPTR);
-        CHECK_RET(ViewCopyIfPresent(hExport, params.hOutOptional, executorPtr) == ACLNN_SUCCESS,
+        GDN_CHECK_RET(ViewCopyIfPresent(hExport, params.hOutOptional, executorPtr) == ACLNN_SUCCESS,
                   ACLNN_ERR_INNER_NULLPTR);
         if (params.gCumsumOutOptional != nullptr) {
             const aclTensor *gCumsumBth = TransposeContiguous(gCumsumBht, {0, 2, 1}, executorPtr);
             const aclTensor *gCumsumExport = gCumsumBth;
-            CHECK_RET(ViewCopyIfPresent(gCumsumExport, params.gCumsumOutOptional, executorPtr) == ACLNN_SUCCESS,
+            GDN_CHECK_RET(ViewCopyIfPresent(gCumsumExport, params.gCumsumOutOptional, executorPtr) == ACLNN_SUCCESS,
                       ACLNN_ERR_INNER_NULLPTR);
         }
         if (params.betaEffOutOptional != nullptr) {
             const aclTensor *betaEffBth = TransposeContiguous(betaEffBht, {0, 2, 1}, executorPtr);
             const aclTensor *betaEffExport = betaEffBth;
-            CHECK_RET(ViewCopyIfPresent(betaEffExport, params.betaEffOutOptional, executorPtr) == ACLNN_SUCCESS,
+            GDN_CHECK_RET(ViewCopyIfPresent(betaEffExport, params.betaEffOutOptional, executorPtr) == ACLNN_SUCCESS,
                       ACLNN_ERR_INNER_NULLPTR);
         }
 
@@ -1180,7 +1181,7 @@ aclnnStatus aclnnChunkGatedDeltaRuleFwd(
     void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream)
 {
     L2_DFX_PHASE_2(aclnnChunkGatedDeltaRuleFwd);
-    CHECK_COND(CommonOpExecutorRun(workspace, workspaceSize, executor, stream) == ACLNN_SUCCESS,
+    GDN_CHECK_COND(CommonOpExecutorRun(workspace, workspaceSize, executor, stream) == ACLNN_SUCCESS,
                ACLNN_ERR_INNER, "ChunkGatedDeltaRuleFwd launch failed.");
     return ACLNN_SUCCESS;
 }

@@ -10,6 +10,7 @@
 | `executor_chunk_gated_delta_rule_fwd.py` | ATK 执行器（`executor_chunk_gated_delta_rule_fwd`） |
 | `atk_role_contract.py` | 三路角色合同（CPU 双标杆） |
 | `gdn_reference.py` | CPU 参考实现（FP64 / 同精度两种内部精度） |
+| `simulate_nonfinite.py` | 长链非有限值的本地数值模拟；区分数学发散与 chunk/舍入影响，不调用 NPU |
 | `smoke.json` | 三条最小烟测用例（旧 11 项输入契约） |
 | `atk_chunk_gated_delta_rule_fwd_perf.json` | 性能、显存与模型 shape 用例 |
 
@@ -21,6 +22,17 @@
   - `dut`：NPU 节点 `npu_dut`（或 `phase6`），运行融合算子；
   - `benchmark`：CPU，`is_benchmark_task=True`，FP64 参考；
   - `golden`：CPU，`is_benchmark_task=False`，NPU 同精度的 CPU 实现（FP32 内部）。
+
+长链非有限值的本地复核（不需要 NPU；输出是诊断证据，不是设备验收结果）：
+
+```bash
+# 原始带符号输入：同时打印 chunk 数值链与 FP64 逐 token 递推的首次越界位置
+python3 simulate_nonfinite.py --recurrent --seeds 20260701
+
+# 稳定输入对照
+python3 simulate_nonfinite.py --tokens 11274 --seeds 0 20260701 \
+    --g-range -0.1318526978733884 0 --beta-range 0 1
+```
 
 ## 生成
 
@@ -87,6 +99,17 @@ atk node --name npu_dut --backend npu --devices 0 --output_path ./atk_output/acc
 仅当执行器检测到非有限输出时，才会在该目录保存包含实际输入、全部公开输出、
 case 配置及首个错误索引的 `.pt` 现场文件，并在异常中打印文件路径；不设置该变量时
 不保存额外文件。单次复跑通过不能排除时序问题，建议结合上述 `accuracy_dc` 循环捕获现场。
+
+环境变量契约：
+
+| 项目 | 行为 |
+| --- | --- |
+| 名称与默认值 | `GDN_ATK_FAILURE_DUMP`；未设置或为空字符串时不创建转储目录或文件 |
+| 生效范围与消费方 | 仅当前 ATK worker 进程中的 `executor_chunk_gated_delta_rule_fwd.py`；不影响算子 kernel、CPU 标杆或其他算子 |
+| 路径与优先级 | 仅接受环境变量指定的目录，展开 `~` 后转为绝对路径并递归创建；没有命令行参数或配置文件覆盖关系 |
+| 文件与并发 | 仅检测到非有限输出时写入一个 `.pt`；文件名包含 case、角色、输出槽位、PID 和纳秒时间戳，避免 worker 间重名 |
+| 异常值与生命周期 | 目录创建或保存失败不替换原始非有限异常，而是在其中追加 `failure_dump_error`；文件不会自动清理，由调用方管理磁盘空间 |
+| 验证与回退 | 分别检查未设置、有效目录、不可写目录和 accuracy_dc 重复捕获；取消设置该变量即恢复不转储行为 |
 
 内存安全（`mssanitizer` 包裹 ATK `run` 任务）：
 

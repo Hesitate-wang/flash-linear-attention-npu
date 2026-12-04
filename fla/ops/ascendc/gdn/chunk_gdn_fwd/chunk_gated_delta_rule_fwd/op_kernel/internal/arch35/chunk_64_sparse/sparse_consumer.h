@@ -919,15 +919,25 @@ private:
     __aicore__ inline void RunCubeQs(int64_t chunk)
     {
         const uint32_t slot = static_cast<uint32_t>(chunk & 1);
-        const bool transposeB = td_.stateVFirst == 0;
+        const bool stateVFirst = td_.stateVFirst != 0;
         LocalTensor<float> qs = QsAccumulator(chunk);
         AicWaitBoth(kConsQExp);
         AicWaitBoth(kConsS);
+        if (stateVFirst) {
+            // Every V-row half depends on both K-column panels. Wait for the
+            // complete [V,K] state before the first load, rather than treating
+            // the second K panel as an independent second output half.
+            AicWaitBoth(kConsS1);
+        }
         // QExp goes to bank1 and H to its own B slots, so neither load waits for
         // the T@Vb mmad still in flight. Both were retired by the chunk-head
         // M_MTE1 drain, so no operand release wait is needed here either.
         LoadA(l0A1_, l1QExp_[slot], 64, 128, false);
-        LoadB(l0B2_, l1H_[slot], 64, 128, transposeB);
+        if (stateVFirst) {
+            LoadBStateVFirst(l0B2_, l1H_[slot], 0);
+        } else {
+            LoadB(l0B2_, l1H_[slot], 64, 128, true);
+        }
         SetFlag<HardEvent::MTE1_M>(0);
         WaitFlag<HardEvent::MTE1_M>(0);
         // Consume the same-parity O Fixpipe release (two chunks back) before
@@ -935,9 +945,15 @@ private:
         WaitFlag<HardEvent::FIX_M>(QsReleaseEvent(chunk));
         IssueMm(l0A1_, l0B2_, qs, 64, 64, 128, true);
 
-        AicWaitBoth(kConsS1);
-        LocalTensor<bfloat16_t> hC2 = l1H_[slot][kStateElems / 2];
-        LoadB(l0B3_, hC2, 64, 128, transposeB);
+        if (!stateVFirst) {
+            AicWaitBoth(kConsS1);
+        }
+        if (stateVFirst) {
+            LoadBStateVFirst(l0B3_, l1H_[slot], kHalfDim);
+        } else {
+            LocalTensor<bfloat16_t> hC2 = l1H_[slot][kStateElems / 2];
+            LoadB(l0B3_, hC2, 64, 128, true);
+        }
         SetFlag<HardEvent::MTE1_M>(0);
         WaitFlag<HardEvent::MTE1_M>(0);
         IssueMm(l0A1_, l0B3_, qs[kChunk * kHalfDim], 64, 64, 128, true);

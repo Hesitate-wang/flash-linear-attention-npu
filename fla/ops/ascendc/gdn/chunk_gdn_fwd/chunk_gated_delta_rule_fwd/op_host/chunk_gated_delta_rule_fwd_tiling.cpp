@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  */
+#include "gdn_dfx_report.h"
 #include "chunk_gated_delta_rule_fwd_tiling.h"
 
 #include "tiling/platform/platform_ascendc.h"
@@ -16,7 +17,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
 ge::graphStatus Tiling4ChunkGatedDeltaRuleFwd(gert::TilingContext *context)
 {
     OP_CHECK_IF(context == nullptr,
-                OP_LOGE("ChunkGatedDeltaRuleFwd", "Invalid tiling context."),
+                GDN_OP_LOGE("ChunkGatedDeltaRuleFwd", "Invalid tiling context."),
                 return ge::GRAPH_FAILED);
     const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
     if (platform.GetCurNpuArch() == NpuArch::DAV_3510) {

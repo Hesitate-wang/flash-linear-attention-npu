@@ -14,7 +14,7 @@
 #include "operators/chunk_kkt_solve_tri/op_kernel/solve_layout_staging.h"
 #undef GDN_CHUNK_CUMSUM_KKT_SOLVE_IMPL_ONLY
 
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
 #include "operators/solve_tri_fp32/solve_tri_pipeline.h"
 #endif
 
@@ -27,7 +27,7 @@ constexpr uint32_t OWNER_MTE3_TO_V_EVENT = 2;
 constexpr uint32_t UB_ALIGNMENT = 32;
 constexpr uint32_t PHASE6_TILING_ALIGNMENT = 8;
 constexpr uint64_t PHASE6_SOLVE_DONE_FLAG = 5;
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 constexpr AscendC::SyncAllConfig PHASE6_HO_SYNC_CONFIG = {PIPE_MTE3, PIPE_MTE2};
 #endif
 
@@ -222,7 +222,7 @@ __aicore__ inline void WritePublicCumsumRows(
     }
 }
 
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
 // HO 空闲流水统一准入（仅 220）：host 的 hoPipelineAvailable 只是 GM 预留信号，
 // 设备侧用与 H 一致的任务轴独立复核全部结构条件。所有 AIC/AIV 基于相同只读
 // 输入得出同一配置，不新增全核同步；任一条件不满足即保持默认关闭。
@@ -340,7 +340,7 @@ __aicore__ inline void ResolveHoIdlePipeline(
 }
 #endif
 
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
 // 每次调用只处理同一物理组的一批parent。保留原KKT后处理和低精度舍入点。
 template <typename InputT, bool kPreparedCumsum>
 __aicore__ inline void RunKktEpilogueBatch(
@@ -523,7 +523,7 @@ __aicore__ inline void RunPhase6(
     GM_ADDR vNew = userWorkspace + phase5->vNewIntermediateOffset;
     GdnMegaArch22RecomputeWUTilingData recomputeTiling{};
     CopyRecomputeTiling(&phase5->recompute, recomputeTiling);
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
     RunFrontBatch<InputT, kPreparedCumsum>(
         k, v, beta, rawG, cuSeqlens, chunkIndices, gCumsumBht, A, w, u,
         userWorkspace, phase6, abc, recomputeTiling);
@@ -611,7 +611,7 @@ __aicore__ inline void RunPhase6(
             WritePublicCumsumRows(gCumsumBht, gCumsumBth, cuSeqlens, chunkIndices, abc);
         }
     }
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
     GdnHoPipeline::HoPipelineConfig hoIdleConfig{};
     GM_ADDR hoIdleReadyAddr = nullptr;
     ResolveHoIdlePipeline(tiling, cuSeqlens, userWorkspace, phase6, hoIdleConfig,
@@ -630,7 +630,7 @@ __aicore__ inline void RunPhase6(
                              hoIdleConfigPtr, hoIdleReadyAddr, abc.qkvLayout == 1);
 
     if (!hoIdleEnabled) {
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
         // H publishes h/vNew through MTE3 and O first consumes them through MTE2.
         // Limit the global hand-off to those pipelines instead of draining PIPE_ALL.
         AscendC::SyncAll<false, PHASE6_HO_SYNC_CONFIG>();
@@ -656,7 +656,7 @@ __aicore__ inline void RunPhase6(
         // [0, P) 完成 H 后直达最终会合；仅空闲物理核组 [P, C) 执行 O，O 内部
         // 无 SyncAll、保持已有局部握手。AIC 物理组是 GetBlockIdx()，AIV 物理组
         // 是 GetBlockIdx()/GetSubBlockNum()（即上方 coreGroup）。
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
         if (coreGroup >= hoIdleConfig.producerCount) {
             DispatchFwdO<InputT>(q, k, vNew, h, gCumsumBht, cuSeqlens, chunkIndices, o,
                          userWorkspace, &oTiling, &hoIdleConfig, hoIdleReadyAddr, abc.qkvLayout == 1, abc.oLayout == 1);

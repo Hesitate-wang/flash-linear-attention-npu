@@ -100,8 +100,9 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
                     stateShape == nullptr || qDesc == nullptr || kDesc == nullptr ||
                     vDesc == nullptr || betaDesc == nullptr || gDesc == nullptr ||
                     stateDesc == nullptr) {
-        OP_LOGE_WITHOUT_REPORT(
-            OP_NAME, "%s: tiling metadata of q/k/v/beta/g/o/final_state is missing", __func__);
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            OP_NAME, "tiling metadata",
+            "q/k/v/beta/g/o/final_state metadata is incomplete; expected all descriptors and shapes");
         return ge::GRAPH_FAILED;
     }
 

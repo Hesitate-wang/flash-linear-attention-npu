@@ -15,6 +15,7 @@
 #ifndef GDN_MEGA_ARCH35_RECOMPUTE_W_U_FWD_TILING_PROCESSOR_H
 #define GDN_MEGA_ARCH35_RECOMPUTE_W_U_FWD_TILING_PROCESSOR_H
 
+#include "../../../../../../op_host/gdn_dfx_report.h"
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -125,12 +126,12 @@ public:
                                              const char *inputName)
     {
         OP_CHECK_IF(curShape == nullptr,
-                    OP_LOGE(ctx_.nodeName, "Input %s is required, but got nullptr.", inputName),
+                    GDN_OP_LOGE(ctx_.nodeName, "Input %s is required, but got nullptr.", inputName),
                     return ge::GRAPH_FAILED);
         const gert::Shape storageShape = curShape->GetStorageShape();
         size_t dimNum = storageShape.GetDimNum();
         OP_CHECK_IF(dimNum != validDimNum,
-                    OP_LOGE(ctx_.nodeName,
+                    GDN_OP_LOGE(ctx_.nodeName,
                             "Check input %s shape failed, the dim num should be %zu, but get %zu.", inputName,
                             validDimNum, dimNum),
                     return ge::GRAPH_FAILED);
@@ -166,7 +167,7 @@ public:
             shapeDim1 = shape1.GetDim(dimIndex);
             shapeDim2 = shape2.GetDim(dimIndex);
             OP_CHECK_IF(shapeDim1 != shapeDim2,
-                        OP_LOGE(ctx_.nodeName,
+                        GDN_OP_LOGE(ctx_.nodeName,
                                 "Compare input shape of %s and %s failed, the length of dim %zu should be same,but got "
                                 "%zu and %zu.",
                                 inputName1, inputName2, dimIndex, shapeDim1, shapeDim2),
@@ -242,7 +243,7 @@ public:
         const uint64_t sizeofBetaType =
             betaType == ge::DataType::DT_FLOAT ? RECOMPUTE_W_U_FWD_SIZE_FP32 : RECOMPUTE_W_U_FWD_SIZE_HALF;
         OP_CHECK_IF(ubSize <= RECOMPUTE_W_U_FWD_INTERLEAVED_UB_RESERVED_BYTES,
-                    OP_LOGE(ctx_.nodeName, "UB size is too small for the A5 interleaved recompute path."),
+                    GDN_OP_LOGE(ctx_.nodeName, "UB size is too small for the A5 interleaved recompute path."),
                     return ge::GRAPH_FAILED);
 
         const uint64_t usableUbSize = ubSize - RECOMPUTE_W_U_FWD_INTERLEAVED_UB_RESERVED_BYTES;
@@ -257,7 +258,7 @@ public:
             useUbSize = rowNum * bytesPerRow;
         }
         OP_CHECK_IF(rowNum < RECOMPUTE_W_U_FWD_INTERLEAVED_MIN_VEC_ROW || useUbSize > usableUbSize,
-                    OP_LOGE(ctx_.nodeName, "UB size is insufficient for the A5 interleaved recompute path."),
+                    GDN_OP_LOGE(ctx_.nodeName, "UB size is insufficient for the A5 interleaved recompute path."),
                     return ge::GRAPH_FAILED);
 
         // Keep the fused trailer layout unchanged: the A5 vector path consumes
@@ -279,50 +280,50 @@ public:
         Hk = static_cast<int64_t>(kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_1));
         Hv = static_cast<int64_t>(vStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_1));
         OP_CHECK_IF(Hk <= 0 || Hv <= 0,
-                    OP_LOGE(ctx_.nodeName,
+                    GDN_OP_LOGE(ctx_.nodeName,
                             "Invalid head dim: Hk and Hv must be positive, but got Hk=%ld, Hv=%ld.", Hk, Hv),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(Hv % Hk != 0,
-                    OP_LOGE(ctx_.nodeName,
+                    GDN_OP_LOGE(ctx_.nodeName,
                             "GVA check: Hv must be divisible by Hk, but got Hk=%ld, Hv=%ld.", Hk, Hv),
                     return ge::GRAPH_FAILED);
         hvPerHk = Hv / Hk;
         OP_CHECK_IF(vStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0) != kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0),
-                    OP_LOGE(ctx_.nodeName, "Compare B: v B=%ld vs k B=%ld mismatch.",
+                    GDN_OP_LOGE(ctx_.nodeName, "Compare B: v B=%ld vs k B=%ld mismatch.",
                             vStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0), kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0)),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(vStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2) != kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2),
-                    OP_LOGE(ctx_.nodeName, "Compare T: v T=%ld vs k T=%ld mismatch.",
+                    GDN_OP_LOGE(ctx_.nodeName, "Compare T: v T=%ld vs k T=%ld mismatch.",
                             vStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2), kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2)),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(CompareShape(betaStorageShape, gStorageShape, RECOMPUTE_W_U_FWD_INPUT_BETA_NAME,
                                  RECOMPUTE_W_U_FWD_INPUT_G_NAME, RECOMPUTE_W_U_FWD_DIM_NUM_3) != ge::GRAPH_SUCCESS,
                     , return ge::GRAPH_FAILED);
         OP_CHECK_IF(kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0) != gStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0),
-                    OP_LOGE(ctx_.nodeName, "Compare B: k B=%ld vs g B=%ld mismatch.", kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0),
+                    GDN_OP_LOGE(ctx_.nodeName, "Compare B: k B=%ld vs g B=%ld mismatch.", kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0),
                             gStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0)),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2) != gStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2),
-                    OP_LOGE(ctx_.nodeName, "Compare T: k T=%ld vs g T=%ld mismatch.", kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2),
+                    GDN_OP_LOGE(ctx_.nodeName, "Compare T: k T=%ld vs g T=%ld mismatch.", kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2),
                             gStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2)),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0) != AStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0),
-                    OP_LOGE(ctx_.nodeName, "Compare B: k B=%ld vs A B=%ld mismatch.", kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0),
+                    GDN_OP_LOGE(ctx_.nodeName, "Compare B: k B=%ld vs A B=%ld mismatch.", kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0),
                             AStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0)),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2) != AStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2),
-                    OP_LOGE(ctx_.nodeName, "Compare T: k T=%ld vs A T=%ld mismatch.", kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2),
+                    GDN_OP_LOGE(ctx_.nodeName, "Compare T: k T=%ld vs A T=%ld mismatch.", kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2),
                             AStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2)),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(AStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_1) != Hv,
-                    OP_LOGE(ctx_.nodeName, "Compare head: A H=%ld must equal Hv=%ld.", AStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_1), Hv),
+                    GDN_OP_LOGE(ctx_.nodeName, "Compare head: A H=%ld must equal Hv=%ld.", AStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_1), Hv),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(betaStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_1) != Hv,
-                    OP_LOGE(ctx_.nodeName, "Compare head: beta H=%ld must equal Hv=%ld.",
+                    GDN_OP_LOGE(ctx_.nodeName, "Compare head: beta H=%ld must equal Hv=%ld.",
                             betaStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_1), Hv),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(gStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_1) != Hv,
-                    OP_LOGE(ctx_.nodeName, "Compare head: g H=%ld must equal Hv=%ld.", gStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_1), Hv),
+                    GDN_OP_LOGE(ctx_.nodeName, "Compare head: g H=%ld must equal Hv=%ld.", gStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_1), Hv),
                     return ge::GRAPH_FAILED);
         T = static_cast<int64_t>(vStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_2));
         K = static_cast<int64_t>(kStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_3));
@@ -335,24 +336,24 @@ public:
         tiling_.K = K;
         tiling_.V = V;
         OP_CHECK_IF(V != RECOMPUTE_W_U_FWD_V_DIM_128 && V != RECOMPUTE_W_U_FWD_V_DIM_256,
-                    OP_LOGE(ctx_.nodeName,
+                    GDN_OP_LOGE(ctx_.nodeName,
                             "Check value dim V failed: only %ld or %ld is supported, but get %ld.",
                             RECOMPUTE_W_U_FWD_V_DIM_128, RECOMPUTE_W_U_FWD_V_DIM_256, V),
                     return ge::GRAPH_FAILED);
         chunkSize = static_cast<int64_t>(ctx_.chunkSize);
         OP_CHECK_IF(chunkSize != RECOMPUTE_W_U_FWD_CHUNK_SIZE_64 && chunkSize != RECOMPUTE_W_U_FWD_CHUNK_SIZE_128,
-                    OP_LOGE(ctx_.nodeName,
+                    GDN_OP_LOGE(ctx_.nodeName,
                             "Check attr chunkSize failed, the chunkSize should be 64 or 128, but get %ld.", chunkSize),
                     return ge::GRAPH_FAILED);
         tiling_.chunkSize = chunkSize;
 
         OP_CHECK_IF(SetVbVecRow(ctx_.ubSize, ctx_.kDtype, ctx_.betaDtype) != ge::GRAPH_SUCCESS,
-                    OP_LOGE(ctx_.nodeName, "SetVbVecRow Failed."), return ge::GRAPH_FAILED);
+                    GDN_OP_LOGE(ctx_.nodeName, "SetVbVecRow Failed."), return ge::GRAPH_FAILED);
         OP_CHECK_IF(SetKbgExpVecRow(ctx_.ubSize, ctx_.kDtype, ctx_.betaDtype) != ge::GRAPH_SUCCESS,
-                    OP_LOGE(ctx_.nodeName, "SetKbgExpVecRow Failed."), return ge::GRAPH_FAILED);
+                    GDN_OP_LOGE(ctx_.nodeName, "SetKbgExpVecRow Failed."), return ge::GRAPH_FAILED);
         if (ctx_.enableA5CompactWorkspace) {
             OP_CHECK_IF(SetInterleavedVecRow(ctx_.ubSize, ctx_.kDtype, ctx_.betaDtype) != ge::GRAPH_SUCCESS,
-                        OP_LOGE(ctx_.nodeName, "SetInterleavedVecRow Failed."), return ge::GRAPH_FAILED);
+                        GDN_OP_LOGE(ctx_.nodeName, "SetInterleavedVecRow Failed."), return ge::GRAPH_FAILED);
         }
         return ge::GRAPH_SUCCESS;
     }
@@ -374,10 +375,10 @@ public:
     ge::graphStatus VariableLenTiling()
     {
         OP_CHECK_IF(ctx_.cuSeqlensShape == nullptr,
-                    OP_LOGE(ctx_.nodeName, "Input %s is required, but got nullptr.", RECOMPUTE_W_U_FWD_INPUT_SEQLENS_NAME),
+                    GDN_OP_LOGE(ctx_.nodeName, "Input %s is required, but got nullptr.", RECOMPUTE_W_U_FWD_INPUT_SEQLENS_NAME),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(ctx_.chunkIndicesShape == nullptr,
-                    OP_LOGE(ctx_.nodeName, "Input %s is required, but got nullptr.",
+                    GDN_OP_LOGE(ctx_.nodeName, "Input %s is required, but got nullptr.",
                             RECOMPUTE_W_U_FWD_INPUT_CHUNK_INDICES_NAME),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(RequiredInputDimNumCheck(ctx_.chunkIndicesShape, 1, RECOMPUTE_W_U_FWD_INPUT_CHUNK_INDICES_NAME) !=
@@ -390,23 +391,23 @@ public:
         const gert::Shape seqlensStorageShape = ctx_.cuSeqlensShape->GetStorageShape();
         int64_t seqlensDim0 = seqlensStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0);
         OP_CHECK_IF(seqlensDim0 < 2,
-                    OP_LOGE(ctx_.nodeName,
+                    GDN_OP_LOGE(ctx_.nodeName,
                             "Check seqlens shape failed, the dim 0 of seqlens should be larger than 1, but get %ld.",
                             seqlensDim0),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(ctx_.cuSeqlensData == nullptr,
-                    OP_LOGE(ctx_.nodeName, "Input %s data is required, but got nullptr.", RECOMPUTE_W_U_FWD_INPUT_SEQLENS_NAME),
+                    GDN_OP_LOGE(ctx_.nodeName, "Input %s data is required, but got nullptr.", RECOMPUTE_W_U_FWD_INPUT_SEQLENS_NAME),
                     return ge::GRAPH_FAILED);
         const int64_t *cuSeqlens = ctx_.cuSeqlensData;
         if (cuSeqlens[0] != 0) {
-            OP_LOGE(ctx_.nodeName, "Check seqlens data failed, the seqlens[0] should be 0, but get %ld.", cuSeqlens[0]);
+            GDN_OP_LOGE(ctx_.nodeName, "Check seqlens data failed, the seqlens[0] should be 0, but get %ld.", cuSeqlens[0]);
             return ge::GRAPH_FAILED;
         }
         std::vector<int64_t> expectChunkIndices;
         for (int64_t i = 1; i < seqlensDim0; i++) {
             int64_t curSeqLen = cuSeqlens[i] - cuSeqlens[i - 1];
             OP_CHECK_IF(curSeqLen <= 0,
-                        OP_LOGE(ctx_.nodeName,
+                        GDN_OP_LOGE(ctx_.nodeName,
                                 "Check seqlens data failed, the seqlens[%ld]:[%ld] should be larger than seqlens[%ld]:[%ld]",
                                 i, cuSeqlens[i], i - 1, cuSeqlens[i - 1]),
                         return ge::GRAPH_FAILED);
@@ -419,18 +420,18 @@ public:
         const gert::Shape chunkIndicesStorageShape = ctx_.chunkIndicesShape->GetStorageShape();
         int64_t chunkIndicesDim0 = chunkIndicesStorageShape.GetDim(RECOMPUTE_W_U_FWD_DIM_0);
         OP_CHECK_IF(chunkIndicesDim0 != static_cast<int64_t>(expectChunkIndices.size()),
-                    OP_LOGE(ctx_.nodeName,
+                    GDN_OP_LOGE(ctx_.nodeName,
                             "Check chunk_indices shape failed, the len of chunk_indices should be %zu, but get %ld.",
                             expectChunkIndices.size(), chunkIndicesDim0),
                     return ge::GRAPH_FAILED);
         OP_CHECK_IF(ctx_.chunkIndicesData == nullptr,
-                    OP_LOGE(ctx_.nodeName, "Input %s data is required, but got nullptr.",
+                    GDN_OP_LOGE(ctx_.nodeName, "Input %s data is required, but got nullptr.",
                             RECOMPUTE_W_U_FWD_INPUT_CHUNK_INDICES_NAME),
                     return ge::GRAPH_FAILED);
         const int64_t *chunkIndices = ctx_.chunkIndicesData;
         for (size_t i = 0; i < expectChunkIndices.size(); i++) {
             OP_CHECK_IF(expectChunkIndices[i] != chunkIndices[i],
-                        OP_LOGE(ctx_.nodeName,
+                        GDN_OP_LOGE(ctx_.nodeName,
                                 "Check chunk_indices data failed, the chunk_indices[%zu] should be %ld, but get %ld.",
                                 i, expectChunkIndices[i], chunkIndices[i]),
                         return ge::GRAPH_FAILED);
@@ -448,7 +449,7 @@ public:
             static_cast<uint64_t>(tiling_.V);
         if (ctx_.enableA5CompactWorkspace) {
             OP_CHECK_IF(ctx_.aicCoreNum == 0,
-                        OP_LOGE(ctx_.nodeName, "AIC core count must be positive for compact recompute workspace."),
+                        GDN_OP_LOGE(ctx_.nodeName, "AIC core count must be positive for compact recompute workspace."),
                         return ge::GRAPH_FAILED);
             userWorkspaceSize = elementSize * ctx_.aicCoreNum *
                 static_cast<uint64_t>(RECOMPUTE_W_U_FWD_A5_GM_RING_DEPTH) *
@@ -465,7 +466,7 @@ public:
         OP_CHECK_IF(CommonTiling() != ge::GRAPH_SUCCESS, , return ge::GRAPH_FAILED);
         if (IsVariableLength()) {
             OP_CHECK_IF(tiling_.B != RECOMPUTE_W_U_FWD_VAR_LEN_B_DIM_1,
-                        OP_LOGE(ctx_.nodeName,
+                        GDN_OP_LOGE(ctx_.nodeName,
                                 "If cu_seqlens is not nullptr, the dim 0 of q needs to be 1, but now is %ld.",
                                 tiling_.B),
                         return ge::GRAPH_FAILED);

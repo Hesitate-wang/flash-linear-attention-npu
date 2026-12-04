@@ -1,6 +1,7 @@
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_host/op_tiling/arch35/chunk_64_sparse/chunk_gated_delta_rule_fwd_sparse_tiling.h"
 
 #include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/arch35/chunk_64_sparse/sparse_fused_tiling.h"
+#include "fla/ops/ascendc/gdn/chunk_gdn_fwd/chunk_gated_delta_rule_fwd/op_kernel/internal/arch35/chunk_64_sparse/sparse_state_layout.h"
 
 #include <cassert>
 #include <cstdint>
@@ -61,33 +62,52 @@ void CheckDeferredExportSchedules(uint32_t chunks)
     assert(!hArmed);
 }
 
-void CheckTailTReadySchedule(uint32_t chunks, uint32_t tailRows)
+enum class TailPublishMode {
+    kMissing,
+    kPrepare,
+    kAfterWu,
+};
+
+bool CheckTailTReadySchedule(uint32_t chunks, uint32_t tailRows, TailPublishMode mode)
 {
     assert(chunks > 0 && tailRows > 0 && tailRows <= 64);
-    const bool hasPadding = tailRows < 64;
-    const uint32_t tail = chunks - 1;
-    bool aivPublished[2]{false, false};
-    bool aicConsumed = false;
-
-    // Both AIVs clear their half of the tail's parity slot before its state
-    // publication. The prologue covers chunk zero; later tails are prepared by
-    // the preceding chunk's RunAivPrepare, before AfterWu can wait for P/D/O.
-    if (hasPadding) {
-        aivPublished[0] = true;
-        aivPublished[1] = true;
+    if (tailRows == 64) {
+        return true;
     }
-    for (uint32_t even = 0; even < chunks; even += 2) {
-        for (uint32_t lane = 0; lane < 2 && even + lane < chunks; ++lane) {
-            const uint32_t chunk = even + lane;
-            if (hasPadding && chunk == tail) {
-                // RunCubePrepare waits both halves on PIPE_MTE2 before LoadT.
-                assert(aivPublished[0] && aivPublished[1]);
-                assert(!aicConsumed);
+    const uint32_t tail = chunks - 1;
+    uint32_t publishedHalves = 0;
+    bool aicConsumed = false;
+    auto publishBothAivs = [&]() { publishedHalves = 2; };
+
+    // Chunk zero is prepared by the prologue. Later tails must be published by
+    // the preceding chunk's RunAivPrepare, before either side enters AfterWu.
+    if (tail == 0 && mode != TailPublishMode::kMissing) {
+        publishBothAivs();
+    }
+    for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
+        if (mode == TailPublishMode::kPrepare && chunk + 1 == tail) {
+            publishBothAivs();
+        }
+        if ((chunk & 1U) == 0U) {
+            for (uint32_t lane = 0; lane < 2 && chunk + lane < chunks; ++lane) {
+                if (chunk + lane != tail) {
+                    continue;
+                }
+                // RunCubePrepare needs both halves before the paired LoadT.
+                // A missing publication blocks forever. Publishing an odd tail
+                // in AfterWu is also too late: current P/D/O are produced only
+                // after this wait, while the AIV publishes after consuming them.
+                if (publishedHalves != 2 || aicConsumed) {
+                    return false;
+                }
                 aicConsumed = true;
             }
         }
+        if (mode == TailPublishMode::kAfterWu && chunk + 1 == tail) {
+            publishBothAivs();
+        }
     }
-    assert(aicConsumed == hasPadding);
+    return aicConsumed;
 }
 
 void CheckChainAssignment(uint32_t chains, uint32_t launchGroups)
@@ -112,6 +132,50 @@ void CheckChainAssignment(uint32_t chains, uint32_t launchGroups)
     assert(idlePairs == passes * pairs - chains);
 }
 
+void CheckStateVFirstLoadContract()
+{
+    using GdnChunk64Sparse::MakeStateVFirstLoadParams;
+    constexpr uint32_t rows = 128;
+    constexpr uint32_t cols = 128;
+    constexpr uint32_t validRows = 64;
+    constexpr uint32_t fractalRows = 16;
+
+    for (uint32_t half = 0; half < 2; ++half) {
+        const auto params = MakeStateVFirstLoadParams(half * validRows, rows, validRows, cols);
+        assert(params.mStartPosition == half * 4);
+        assert(params.kStartPosition == 0);
+        assert(params.mStep == 4);
+        assert(params.kStep == 8);
+        assert(params.srcStride == 8);
+        assert(params.dstStride == 4);
+        assert(!params.ifTranspose);
+
+        // Reproduce the documented NZ start-fractal calculation. Each selected
+        // 16x16 fractal must belong to this V-row half and cover every K panel
+        // exactly once; the old K-panel-offset mapping cannot satisfy this.
+        uint32_t covered[rows * cols]{};
+        for (uint32_t m = params.mStartPosition; m < params.mStartPosition + params.mStep; ++m) {
+            for (uint32_t k = params.kStartPosition; k < params.kStartPosition + params.kStep; ++k) {
+                const uint32_t fractal = k * params.srcStride + m;
+                assert(fractal < (rows / fractalRows) * (cols / fractalRows));
+                const uint32_t rowBegin = (fractal % (rows / fractalRows)) * fractalRows;
+                const uint32_t colBegin = (fractal / (rows / fractalRows)) * fractalRows;
+                assert(rowBegin >= half * validRows && rowBegin < (half + 1) * validRows);
+                for (uint32_t row = rowBegin; row < rowBegin + fractalRows; ++row) {
+                    for (uint32_t col = colBegin; col < colBegin + fractalRows; ++col) {
+                        ++covered[row * cols + col];
+                    }
+                }
+            }
+        }
+        for (uint32_t row = half * validRows; row < (half + 1) * validRows; ++row) {
+            for (uint32_t col = 0; col < cols; ++col) {
+                assert(covered[row * cols + col] == 1);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -120,6 +184,7 @@ int main()
     static_assert(std::is_standard_layout<GdnChunk64Sparse::FusedTilingData>::value);
     static_assert(std::is_trivially_copyable<GdnChunk64Sparse::FusedTilingData>::value);
     static_assert(sizeof(GdnChunk64Sparse::FusedTilingData) % sizeof(uint64_t) == 0);
+    CheckStateVFirstLoadContract();
 
     ChunkGatedDeltaRuleFwdPipelinePlan exact{};
     assert(BuildChunkGatedDeltaRuleFwdPipelinePlan(2, 4, 130, 2, 6, false, 16, 512, &exact));
@@ -166,7 +231,22 @@ int main()
     }
     for (uint32_t chunks = 1; chunks <= 64; ++chunks) {
         for (uint32_t tailRows : {1U, 31U, 32U, 33U, 63U, 64U}) {
-            CheckTailTReadySchedule(chunks, tailRows);
+            assert(CheckTailTReadySchedule(chunks, tailRows, TailPublishMode::kPrepare));
+            if (chunks > 1 && tailRows < 64) {
+                // The historical prologue-only implementation loses every
+                // later tail, regardless of its parity.
+                assert(!CheckTailTReadySchedule(chunks, tailRows, TailPublishMode::kMissing));
+                const uint32_t tail = chunks - 1;
+                if ((tail & 1U) != 0U) {
+                    // An odd tail published in AfterWu deadlocks with the
+                    // paired AIC load in the same iteration.
+                    assert(!CheckTailTReadySchedule(chunks, tailRows, TailPublishMode::kAfterWu));
+                } else {
+                    // An even tail may legally be published by the preceding
+                    // odd iteration's AfterWu; it is not the deadlock case.
+                    assert(CheckTailTReadySchedule(chunks, tailRows, TailPublishMode::kAfterWu));
+                }
+            }
         }
     }
     return 0;
