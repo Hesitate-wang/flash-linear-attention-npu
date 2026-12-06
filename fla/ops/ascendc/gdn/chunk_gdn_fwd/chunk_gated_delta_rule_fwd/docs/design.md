@@ -107,6 +107,8 @@ KKT, QKT, gate processing, gate ratios and the complete inverse remain FP32. Inv
 
 ## 9. Chunk32 low-parallelism producer/consumer route
 
+The sparse route's review boundaries are recorded in `op_kernel/internal/arch35/chunk_32_sparse/gdn_fwd.md`. Memory maps, synchronization, Producer, Consumer and role dispatch are separate implementation modules. The original grid-stride chunk32 path and shared primitives remain in `chunk_gated_delta_rule_fwd_chunk32/`; this organization changes no Stage, formula, resource lifetime or synchronization order.
+
 ### 9.1 Scope and task mapping
 
 This route changes no public interface, CPU golden, numerical formula or output ownership. For fixed length, `chainCount=B*Hv`; for packed input, `chainCount=sequenceCount*Hv`. When `chainCount<=AIC/2`, host launches exactly `2*chainCount` MIX groups. Group `2*i` is the Producer and group `2*i+1` is the Consumer of chain `i=(sequence,hv)`. Other shapes retain the upstream grid-stride single-group implementation, including the `00e7284e` packed-task mapping.

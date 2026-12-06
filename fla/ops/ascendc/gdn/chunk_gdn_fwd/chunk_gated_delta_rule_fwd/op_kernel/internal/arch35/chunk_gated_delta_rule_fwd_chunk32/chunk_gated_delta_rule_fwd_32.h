@@ -15,12 +15,18 @@
  * q@H does not move H a second time. D then uses the other L0 bank, so its
  * load overlaps q@H. The second K tile overlaps the first D mad, and that
  * mad's fixpipe overlaps the second D mad. A@kbg uses the other L0 bank.
+ *
+ * The adjacent-group Producer/Consumer implementation is split under
+ * chunk_32_sparse/ into memory, synchronization, Producer, Consumer and
+ * pipeline modules. The legacy path and shared primitives remain here.
  */
 
 #ifndef CHUNK_GATED_DELTA_RULE_FWD_32_H
 #define CHUNK_GATED_DELTA_RULE_FWD_32_H
 
 #include "chunk_gated_delta_rule_fwd_32_matmul.h"
+#include "chunk_gated_delta_rule_fwd_32_layout.h"
+#include "../chunk_32_sparse/sparse_memory.h"
 #include "../../../../op_host/op_tiling/arch35/chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32_tiling_data.h"
 #include "chunk_gated_delta_rule_fwd_32_vf.h"
 
@@ -46,134 +52,6 @@ constexpr uint16_t kFlagAttn = 10;
 constexpr uint16_t kFlagP1 = 12;
 constexpr uint16_t kFlagD1 = 13;
 constexpr uint16_t kFlagV1 = 14;
-
-// Adjacent-group pipeline channels. Mode-0 AIC and AIV counter domains are
-// independent, so their numeric IDs need not be disjoint.
-constexpr uint16_t kPipeTFlags[2] = {7, 12};
-constexpr uint16_t kPipeAttnFlags[2] = {13, 14};
-constexpr uint16_t kPipeKFlags[2] = {10, 11};
-constexpr uint16_t kPipeQFlags[2] = {14, 15};
-constexpr uint16_t kPipeTPairDone = 2;
-constexpr uint16_t kPipeAttnPairDone = 4;
-// Consumer UB staging releases (MTE3->V), one per buffer as in chunk64
-// U/W/OSB: each is set after that buffer's L1 upload and waited only before
-// the next Vector write of the same buffer. Primed at chain start.
-constexpr int32_t kPipeVbRelease = 3;
-constexpr int32_t kPipeKbgRelease = 4;
-constexpr int32_t kPipeQexpRelease = 5;
-
-constexpr uint32_t kUbState = 0;
-constexpr uint32_t kUbQ = 16 * 1024;
-constexpr uint32_t kUbK = 24 * 1024;
-constexpr uint32_t kUbV = 32 * 1024;
-// 32-row NZ pitch is 8 * (32*32 B + 32 B pad) = 8448. 16-row pitch is 8 * 544 = 4352.
-// The pad is the vsstb bank fix; L1 copies skip it. Slots after vnz move with it.
-constexpr uint32_t kNz32Pitch = 8448;
-constexpr uint32_t kNz32Elems = kNz32Pitch / sizeof(bfloat16_t);
-constexpr uint32_t kNz16Pitch = 4352;
-constexpr uint32_t kUbQnz = 40 * 1024;
-constexpr uint32_t kUbKnz = kUbQnz + kNz32Pitch;
-constexpr uint32_t kUbKbg = kUbKnz + kNz32Pitch;
-constexpr uint32_t kUbQexp = kUbKbg + kNz32Pitch;
-constexpr uint32_t kUbVnz = kUbQexp + kNz32Pitch;
-constexpr uint32_t kUbG = kUbVnz + kNz32Pitch;
-constexpr uint32_t kUbBeta = kUbG + 1024;
-constexpr uint32_t kUbBe = kUbBeta + 1024;
-constexpr uint32_t kUbEg = kUbBe + 2048;
-constexpr uint32_t kUbKkt = kUbEg + 4096;
-constexpr uint32_t kUbQk = kUbKkt + 4096;
-constexpr uint32_t kUbL = kUbQk + 4096;
-constexpr uint32_t kUbA = kUbL + 4096;
-constexpr uint32_t kUbAbf = kUbA + 4096;
-constexpr uint32_t kUbAttn = kUbAbf + 2048;
-constexpr uint32_t kUbU = kUbAttn + 2048;
-constexpr uint32_t kUbVn = 128256;
-constexpr uint32_t kUbVg = kUbVn + kNz16Pitch;
-constexpr uint32_t kUbO = kUbVg + kNz16Pitch;
-// Two 32-row D slices per AIV, so the cube can land both before the saxpy.
-constexpr uint32_t kUbD = 182016;
-// FP32 recurrence, 64x128. The BF16 cube image stays at kUbState.
-constexpr uint32_t kUbStateF = 198400;
-// FP32 ND staging. Same bytes as the KKT tile; Init and the final store finish
-// before that tile is live. The scatter over-reads 48 floats past this range.
-constexpr uint32_t kUbNdF = kUbKkt;
-constexpr uint32_t kUbEye = 149248;
-constexpr uint32_t kUbSh = 153344;
-constexpr uint32_t kUbScratch = 157440;
-constexpr uint32_t kUbG2 = 165632;
-constexpr uint32_t kUbEg2 = 167680;
-// ND image of this AIV's 64x128 state. UB ends at 248KB.
-constexpr uint32_t kUbHnd = 231168;
-
-constexpr uint32_t kL1H = 0;
-constexpr uint32_t kL1Slot = 40 * 1024;
-constexpr uint32_t kL1Stride = 56 * 1024;
-constexpr uint32_t kOffQ = 0;
-constexpr uint32_t kOffK = 8 * 1024;
-constexpr uint32_t kOffVb = 16 * 1024;
-constexpr uint32_t kOffKbg = 24 * 1024;
-constexpr uint32_t kOffQexp = 32 * 1024;
-constexpr uint32_t kOffA = 40 * 1024;
-constexpr uint32_t kOffAttn = 42 * 1024;
-constexpr uint32_t kOffW = 44 * 1024;
-constexpr uint32_t kL1Vn = 160 * 1024;
-constexpr uint32_t kL1Vg = 168 * 1024;
-// Producer-only K/Q: three pair generations times two lanes, 96 KiB total.
-constexpr uint32_t kL1PipeK = kL1Slot;
-constexpr uint32_t kL1PipeQ = kL1PipeK + 48 * 1024;
-
-// Pipeline Producer: chunk64 role/lifetime architecture with chunk32 tiles.
-// Raw and normalized K/Q are pair-double-buffered. L/X alias normalized K/Q;
-// ratio and T/APrime outputs have independent pair-parity storage.
-constexpr uint32_t kPUbK = 0;
-constexpr uint32_t kPUbQ = 16 * 1024;
-constexpr uint32_t kPUbKHat = 32 * 1024;
-constexpr uint32_t kPUbQHat = 49 * 1024;
-constexpr uint32_t kPUbKkt = 66 * 1024;
-constexpr uint32_t kPUbQk = 70 * 1024;
-constexpr uint32_t kPUbRatio = 74 * 1024;
-constexpr uint32_t kPUbGates = 82 * 1024;
-constexpr uint32_t kPUbGateSlotBytes = 2 * 1024;
-constexpr uint32_t kPUbGateEg = 256;
-constexpr uint32_t kPUbGateBe = 1024;
-constexpr uint32_t kPUbGateRstd = 1536;
-constexpr uint32_t kPUbGateRawBeta = 1792;
-constexpr uint32_t kPUbShift = 88 * 1024;
-constexpr uint32_t kPUbScratch = 90 * 1024;
-constexpr uint32_t kPUbEye = 98 * 1024;
-constexpr uint32_t kPUbOut = 102 * 1024;
-constexpr uint32_t kPUbOutSlotBytes = 4 * 1024;
-constexpr uint32_t kPUbEnd = kPUbOut + 2 * kPUbOutSlotBytes;
-static_assert(kPUbKHat + 2 * kNz32Pitch <= kPUbQHat);
-static_assert(kPUbQHat + 2 * kNz32Pitch <= kPUbKkt);
-static_assert(kPUbGates + 3 * kPUbGateSlotBytes <= kPUbShift);
-static_assert(kPUbShift + 6 * 64 * sizeof(uint32_t) <= kPUbScratch);
-static_assert(kPUbScratch + 8 * 1024 <= kPUbEye);
-static_assert(kPUbEye + 4 * 1024 <= kPUbOut);
-static_assert(kPUbEnd <= 248 * 1024);
-
-// Pipeline Consumer normalized half-row buffers and parity H slots.
-constexpr uint32_t kCUbNormK = 40 * 1024;
-constexpr uint32_t kCUbNormQ = kCUbNormK + 2 * kNz16Pitch;
-constexpr uint32_t kCUbKbg = kCUbNormQ + 2 * kNz16Pitch;
-constexpr uint32_t kCUbQexp = kCUbKbg + kNz16Pitch;
-constexpr uint32_t kCUbVb = kCUbQexp + kNz16Pitch;
-constexpr uint32_t kCUbDF = kUbU;
-constexpr uint32_t kCUbUF = kUbD;
-static_assert(kCUbDF + 64 * kDim * sizeof(float) <= kUbEye);
-static_assert(kCUbUF + kBt * kDim * sizeof(float) <= kUbStateF);
-constexpr uint32_t kCL1PipeH = 192 * 1024;
-constexpr uint32_t kCL1PipeHSlotBytes = 32 * 1024;
-
-// Pipeline Consumer L0: two parity QS/O accumulators and four 16 KiB B slots.
-constexpr uint32_t kL0BHalfSlotBytes = 16 * 1024;
-constexpr uint32_t kL0C1Bytes = 32 * 1024;
-constexpr uint32_t kL0CDBytes = 64 * 1024;
-constexpr uint32_t kL0CQs0Bytes = 128 * 1024;
-constexpr uint32_t kL0CQs1Bytes = 160 * 1024;
-constexpr uint32_t kL0APrimeOffset = kBt * kDim;
-constexpr uint32_t kPipelineFixEventCount = 6;
-static_assert(kL0CQs1Bytes + kBt * kDim * sizeof(float) <= 256 * 1024);
 
 // Fast inference is stateVFirst=0, allowNegEigval=0, and no exported
 // intermediates. Those tests then disappear from the per-chunk loop.
@@ -534,99 +412,33 @@ private:
     }
 
     template <pipe_t Pipe>
-    __aicore__ inline void SetMode0(uint16_t id)
-    {
-        CrossCoreSetFlag<0x0, Pipe>(id);
-    }
+    __aicore__ inline void SetMode0(uint16_t id);
 
     template <pipe_t Pipe>
-    __aicore__ inline void WaitMode0(uint16_t id)
-    {
-        CrossCoreWaitFlag<0x0, Pipe>(id);
-    }
+    __aicore__ inline void WaitMode0(uint16_t id);
 
-    __aicore__ inline void SetPipeNormalized(uint32_t pair, bool isK)
-    {
-        SetMode0<PIPE_MTE3>(isK ? kPipeKFlags[pair & 1U] : kPipeQFlags[pair & 1U]);
-    }
+    __aicore__ inline void SetPipeNormalized(uint32_t pair, bool isK);
 
-    __aicore__ inline void SetPipeT(uint32_t pair)
-    {
-        SetMode0<PIPE_MTE2>(kPipeTFlags[pair & 1U]);
-    }
+    __aicore__ inline void SetPipeT(uint32_t pair);
 
-    __aicore__ inline void SetPipeAttn(uint32_t pair)
-    {
-        SetMode0<PIPE_FIX>(kPipeAttnFlags[pair & 1U]);
-    }
+    __aicore__ inline void SetPipeAttn(uint32_t pair);
 
-    __aicore__ inline void WaitPipeNormalizedCredit(uint32_t pair, bool isK)
-    {
-        if (pair >= 2U) {
-            const uint32_t previous = pair - 2U;
-            WaitMode0<PIPE_MTE3>(isK ? kPipeKFlags[previous & 1U] : kPipeQFlags[previous & 1U]);
-        }
-    }
+    __aicore__ inline void WaitPipeNormalizedCredit(uint32_t pair, bool isK);
 
-    __aicore__ inline void WaitPipeTCredit(uint32_t pair)
-    {
-        if (pair >= 2U) {
-            WaitMode0<PIPE_MTE2>(kPipeTFlags[(pair - 2U) & 1U]);
-        }
-    }
+    __aicore__ inline void WaitPipeTCredit(uint32_t pair);
 
-    __aicore__ inline void WaitPipeAttnCredit(uint32_t pair)
-    {
-        if (pair >= 2U) {
-            WaitMode0<PIPE_FIX>(kPipeAttnFlags[(pair - 2U) & 1U]);
-        }
-    }
+    __aicore__ inline void WaitPipeAttnCredit(uint32_t pair);
 
-    __aicore__ inline void PrimePipeNormalized()
-    {
-        SetMode0<PIPE_MTE2>(kPipeKFlags[0]);
-        SetMode0<PIPE_MTE2>(kPipeQFlags[0]);
-        if (GlobalPairs() >= 2U) {
-            SetMode0<PIPE_MTE2>(kPipeKFlags[1]);
-            SetMode0<PIPE_MTE2>(kPipeQFlags[1]);
-        }
-    }
+    __aicore__ inline void PrimePipeNormalized();
 
-    __aicore__ inline void JoinPipeNormalized(uint32_t pair, bool isK)
-    {
-        const uint16_t id = isK ? kPipeKFlags[pair & 1U] : kPipeQFlags[pair & 1U];
-        WaitMode0<PIPE_MTE2>(id);
-        if (pair + 2U < GlobalPairs()) {
-            SetMode0<PIPE_MTE2>(id);
-        }
-    }
+    __aicore__ inline void JoinPipeNormalized(uint32_t pair, bool isK);
 
-    __aicore__ inline void PrimePipeTA()
-    {
-        SetMode0<PIPE_MTE2>(kPipeTFlags[0]);
-        SetMode0<PIPE_MTE2>(kPipeAttnFlags[0]);
-        if (GlobalPairs() >= 2U) {
-            SetMode0<PIPE_MTE2>(kPipeTFlags[1]);
-            SetMode0<PIPE_MTE2>(kPipeAttnFlags[1]);
-        }
-    }
+    __aicore__ inline void PrimePipeTA();
 
-    __aicore__ inline void JoinPipeT(uint32_t pair)
-    {
-        WaitMode0<PIPE_MTE2>(kPipeTFlags[pair & 1U]);
-        if (pair + 2U < GlobalPairs()) {
-            SetMode0<PIPE_MTE2>(kPipeTFlags[pair & 1U]);
-        }
-    }
+    __aicore__ inline void JoinPipeT(uint32_t pair);
 
     template <pipe_t Pipe>
-    __aicore__ inline void JoinPipeAttn(uint32_t pair)
-    {
-        WaitMode0<Pipe>(kPipeAttnFlags[pair & 1U]);
-        if (pair + 2U < GlobalPairs()) {
-            SetMode0<Pipe>(kPipeAttnFlags[pair & 1U]);
-        }
-    }
+    __aicore__ inline void JoinPipeAttn(uint32_t pair);
 
     // BF16 initial is widened once. FP32 initial is copied into the recurrence
     // and rounded once into the cube image. Issue and conversion are split so the
@@ -813,182 +625,31 @@ private:
         SetFlag<HardEvent::MTE2_V>(0);
     }
 
-    __aicore__ inline void PreparePipelineDecay(uint32_t chunk)
-    {
-        pipelineDecay_ = DecayOf(ubGateEg_[chunk % 3U], pipelineUseDiff_);
-    }
+    __aicore__ inline void PreparePipelineDecay(uint32_t chunk);
 
-    // chunk64 LoadInitialState/ConvertInitialState: the GM read rides MTE2
-    // event 2 behind gate/V(0) and is converted after the chunk-0 operands are
-    // published. Its staging (ubD_/ubNdF_) is idle until the first D Fixpipe.
-    __aicore__ inline void IssuePipelineInitialState()
-    {
-        constexpr uint32_t nElem = 64 * 128;
-        if (hasInitial_ != 0) {
-            IssueInitial(StateElem(), 2);
-        } else {
-            Duplicate(ubState_, static_cast<bfloat16_t>(0), nElem);
-            Duplicate(ubStateF_, 0.f, nElem);
-        }
-    }
+    __aicore__ inline void IssuePipelineInitialState();
 
-    __aicore__ inline void ConvertPipelineInitialState()
-    {
-        if (hasInitial_ != 0) {
-            ConvertInitial(2);
-        }
-        SetFlag<HardEvent::V_MTE3>(1);
-    }
+    __aicore__ inline void ConvertPipelineInitialState();
 
-    // Consumer input stages shared by both AIVs on different 16-row halves.
-    __aicore__ inline void IssuePipelineGate(uint32_t chunk)
-    {
-        const uint32_t slot = chunk % 3U;
-        const int64_t token = vTokenBase_ + static_cast<int64_t>(chunk) * kBt;
-        const uint32_t rows = ChunkRows(chunk);
-        if (rows != static_cast<uint32_t>(kBt)) {
-            Duplicate(ubGateG_[slot], 0.f, static_cast<uint32_t>(kBt));
-            Duplicate(ubGateBeta_[slot], static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt));
-        }
-        // chunk64 IssueGateInputs: every gate-slot reload drains earlier Vector
-        // readers (and the tail clear) before MTE2 overwrites the slot.
-        SetFlag<HardEvent::V_MTE2>(5);
-        WaitFlag<HardEvent::V_MTE2>(5);
-        CopyGmToUbRelaxed(ubGateG_[slot], gGm_, token, rows);
-        CopyGmToUbRelaxed(ubGateBeta_[slot], betaGm_, token, rows);
-        SetFlag<HardEvent::MTE2_V>(7);
-    }
+    __aicore__ inline void IssuePipelineGate(uint32_t chunk);
 
-    __aicore__ inline void PreparePipelineGate(uint32_t chunk)
-    {
-        const uint32_t slot = chunk % 3U;
-        WaitFlag<HardEvent::MTE2_V>(7);
-        if (allowNegEigval_ != 0) {
-            BetaSigmoidVF<true>(ubGateBeta_[slot], ubGateBe_[slot]);
-        } else {
-            BetaSigmoidVF<false>(ubGateBeta_[slot], ubGateBe_[slot]);
-        }
-        RunCumsum(ubGateG_[slot], ubGateEg_[slot]);
-    }
+    __aicore__ inline void PreparePipelineGate(uint32_t chunk);
 
-    __aicore__ inline void IssuePipelineV(uint32_t chunk)
-    {
-        const uint32_t slot = chunk & 1U;
-        const uint32_t row0 = sub_ * 16U;
-        const uint32_t rows = ChunkRows(chunk);
-        const uint32_t valid = row0 < rows ? (rows - row0 < 16U ? rows - row0 : 16U) : 0U;
-        if (chunk >= 2U) {
-            WaitFlag<HardEvent::V_MTE2>(slot);
-        }
-        if (valid < 16U) {
-            Duplicate(ubVHalf_[slot], static_cast<bfloat16_t>(0), 16U * kDim);
-            SetFlag<HardEvent::V_MTE2>(5);
-            WaitFlag<HardEvent::V_MTE2>(5);
-        }
-        if (valid > 0U) {
-            const int64_t token = vTokenBase_ + static_cast<int64_t>(chunk) * kBt + row0;
-            CopyGmToUbRelaxed(ubVHalf_[slot], vGm_, token * kDim, valid * kDim);
-        }
-        SetFlag<HardEvent::MTE2_V>(3U + 3U * slot);
-    }
+    __aicore__ inline void IssuePipelineV(uint32_t chunk);
 
-    __aicore__ inline void ComputePipelineVb(uint32_t chunk)
-    {
-        const uint32_t vSlot = chunk & 1U;
-        const uint32_t gateSlot = chunk % 3U;
-        WaitFlag<HardEvent::MTE2_V>(3U + 3U * vSlot);
-        WaitFlag<HardEvent::MTE3_V>(kPipeVbRelease);
-        ScaleRowsVF(ubVHalf_[vSlot], ubGateBe_[gateSlot],
-                    reinterpret_cast<__ubuf__ bfloat16_t *>(ubVnz_.GetPhyAddr()),
-                    sub_ * 16U, 16U, kHalfNzBlkStride);
-        SetFlag<HardEvent::V_MTE2>(vSlot);
-    }
+    __aicore__ inline void ComputePipelineVb(uint32_t chunk);
 
-    __aicore__ inline void IssuePipelineNormalizedQK(uint32_t chunk)
-    {
-        const uint32_t slot = chunk & 1U;
-        WaitFlag<HardEvent::MTE3_MTE2>(1U + slot);
-        const int64_t rowOffset = static_cast<int64_t>(sub_) * 16 * 16;
-        const auto params = DataCopyParams(kDim / 16, 16, 17, 1);
-        if ((chunk & 1U) == 0U) {
-            JoinPipeNormalized(chunk >> 1U, true);
-        }
-        DataCopy(cUbKnz_[slot], normKGm_[RecordElem(chunk, kNz32Elems) + rowOffset], params);
-        SetFlag<HardEvent::MTE2_V>(slot);
-        if ((chunk & 1U) == 0U) {
-            JoinPipeNormalized(chunk >> 1U, false);
-        }
-        if (chunk >= 2U) {
-            WaitFlag<HardEvent::V_MTE2>(3U + slot);
-        }
-        DataCopy(cUbQnz_[slot], normQGm_[RecordElem(chunk, kNz32Elems) + rowOffset], params);
-        SetFlag<HardEvent::MTE2_V>(4U + slot);
-    }
+    __aicore__ inline void IssuePipelineNormalizedQK(uint32_t chunk);
 
-    __aicore__ inline void IssuePipelineNormalizedPair(uint32_t chunk)
-    {
-        IssuePipelineNormalizedQK(chunk);
-        if (chunk + 1U < nChunk_) {
-            IssuePipelineNormalizedQK(chunk + 1U);
-        }
-    }
+    __aicore__ inline void IssuePipelineNormalizedPair(uint32_t chunk);
 
-    __aicore__ inline void ComputePipelineKbg(uint32_t chunk)
-    {
-        const uint32_t gateSlot = chunk % 3U;
-        const uint32_t slot = chunk & 1U;
-        WaitFlag<HardEvent::MTE2_V>(slot);
-        WaitFlag<HardEvent::MTE3_V>(kPipeKbgRelease);
-        ScaleNz32VF<true, true>(cUbKnz_[slot], ubKbg_, ubGateEg_[gateSlot], ubGateBe_[gateSlot],
-                                sub_ * 16U, 16U, kHalfNzBlkStride);
-    }
+    __aicore__ inline void ComputePipelineKbg(uint32_t chunk);
 
-    // chunk64 UploadNextVb + UploadNormalizedK + ConsumeNormalizedQ. One mode-4
-    // flag covers Vb/K/Kbg (chunk64 U+W: U precedes W on MTE3, so the W wait
-    // already implies U); QExp has its own flag consumed only before QS.
-    __aicore__ inline void UploadPipelineOperands(uint32_t chunk)
-    {
-        const uint32_t slot = chunk & 1U;
-        const uint32_t gateSlot = chunk % 3U;
-        const uint32_t row0 = sub_ * 16U;
-        SetFlag<HardEvent::V_MTE3>(0);
-        WaitFlag<HardEvent::V_MTE3>(0);
-        CopyHalfNz(l1Vb_[slot], ubVnz_, row0);
-        SetFlag<HardEvent::MTE3_V>(kPipeVbRelease);
-        CopyHalfNz(l1K_[slot], cUbKnz_[slot], row0);
-        // The K UB slot is free for the chunk+2 normalized load right after
-        // its own upload; it no longer trails the QExp upload.
-        SetFlag<HardEvent::MTE3_MTE2>(1U + slot);
-        CopyHalfNz(l1Kbg_[slot], ubKbg_, row0);
-        SetFlag<HardEvent::MTE3_V>(kPipeKbgRelease);
-        CrossCoreSetFlag<0x4, PIPE_MTE3>(static_cast<uint16_t>(kFlagQk + sub_ * kAiv1));
+    __aicore__ inline void UploadPipelineOperands(uint32_t chunk);
 
-        WaitFlag<HardEvent::MTE2_V>(4U + slot);
-        WaitFlag<HardEvent::MTE3_V>(kPipeQexpRelease);
-        ScaleNz32VF<false, false>(cUbQnz_[slot], ubQexp_, ubGateEg_[gateSlot], ubGateBe_[gateSlot],
-                                  sub_ * 16U, 16U, kHalfNzBlkStride);
-        // QExp's Vector read is the Q UB slot's last use.
-        SetFlag<HardEvent::V_MTE2>(3U + slot);
-        SetFlag<HardEvent::V_MTE3>(0);
-        WaitFlag<HardEvent::V_MTE3>(0);
-        CopyHalfNz(l1Qexp_[slot], ubQexp_, row0);
-        SetFlag<HardEvent::MTE3_V>(kPipeQexpRelease);
-        CrossCoreSetFlag<0x4, PIPE_MTE3>(static_cast<uint16_t>(kFlagQ + sub_ * kAiv1));
-    }
+    __aicore__ inline void PrimePipelineUbReleases();
 
-    __aicore__ inline void PrimePipelineUbReleases()
-    {
-        SetFlag<HardEvent::MTE3_V>(kPipeVbRelease);
-        SetFlag<HardEvent::MTE3_V>(kPipeKbgRelease);
-        SetFlag<HardEvent::MTE3_V>(kPipeQexpRelease);
-    }
-
-    __aicore__ inline void DrainPipelineUbReleases()
-    {
-        WaitFlag<HardEvent::MTE3_V>(kPipeVbRelease);
-        WaitFlag<HardEvent::MTE3_V>(kPipeKbgRelease);
-        WaitFlag<HardEvent::MTE3_V>(kPipeQexpRelease);
-    }
+    __aicore__ inline void DrainPipelineUbReleases();
 
     __aicore__ inline bool KeyOwner() const
     {
@@ -1061,19 +722,9 @@ private:
     }
 
     __aicore__ inline void PublishPipelineProducerNorm(LocalTensor<bfloat16_t> &nz,
-                                                        LocalTensor<bfloat16_t> l1,
-                                                        GlobalTensor<bfloat16_t> &gm,
-                                                        uint32_t chunk, bool isK)
-    {
-        const uint32_t pair = chunk >> 1U;
-        SetFlag<HardEvent::V_MTE3>(0);
-        WaitFlag<HardEvent::V_MTE3>(0);
-        CopyPaddedNz32ToL1(l1, nz);
-        CrossCoreSetFlag<0x4, PIPE_MTE3>(isK ? kFlagQk : kFlagQ);
-        DataCopy(gm[RecordElem(chunk, kNz32Elems)], nz, kNz32Elems);
-        WaitPipeNormalizedCredit(pair, isK);
-        SetPipeNormalized(pair, isK);
-    }
+        LocalTensor<bfloat16_t> l1,
+        GlobalTensor<bfloat16_t> &gm,
+        uint32_t chunk, bool isK);
 
     __aicore__ inline void PublishKFlag(uint32_t chunk)
     {
@@ -1290,15 +941,7 @@ private:
         CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagV);
     }
 
-    __aicore__ inline void EmitPipelineV(LocalTensor<float> eg, bool useDiff, uint32_t col0)
-    {
-        const uint32_t row0 = sub_ * 16U;
-        VnewHalfVF<float, false>(ubUF_, eg, ubVn_, ubVg_, row0, 0, 16, useDiff, col0, 64);
-        SetFlag<HardEvent::V_MTE3>(4);
-        WaitFlag<HardEvent::V_MTE3>(4);
-        CopyHalfNz(l1Vg_, ubVg_, row0, col0, 64);
-        CrossCoreSetFlag<0x4, PIPE_MTE3>(col0 == 0 ? kFlagV : kFlagV1);
-    }
+    __aicore__ inline void EmitPipelineV(LocalTensor<float> eg, bool useDiff, uint32_t col0);
 
     __aicore__ inline void StoreOutput(uint32_t chunk)
     {
@@ -1441,50 +1084,7 @@ private:
         }
     }
 
-    __aicore__ inline void ApplyPipelineD(uint32_t chunk)
-    {
-        const bool upload = chunk + 1U < nChunk_;
-        const float decay = pipelineDecay_;
-        bool holdH = false;
-        if constexpr (!kFastInfer) {
-            holdH = stateVFirst_ != 0 && outH_ != 0;
-        }
-        CrossCoreWaitFlag<0x4, PIPE_V>(kFlagD);
-        SaxpyStateVF(ubStateF_, ubState_, ubDF_, decay, 0, 8);
-        SetFlag<HardEvent::V_MTE3>(1);
-        if (upload) {
-            WaitFlag<HardEvent::V_MTE3>(1);
-            CopyPipelineStatePanels((chunk + 1U) & 1U, 0, 4);
-            if (!holdH) {
-                CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagH0);
-            }
-            PreparePipelineDecay(chunk + 1U);
-        }
-
-        CrossCoreWaitFlag<0x4, PIPE_V>(kFlagD1);
-        SaxpyStateVF(ubStateF_, ubState_, ubDF_, decay, 8, 8);
-        SetFlag<HardEvent::V_MTE3>(2);
-        if (upload) {
-            WaitFlag<HardEvent::V_MTE3>(2);
-            CopyPipelineStatePanels((chunk + 1U) & 1U, 4, 4);
-            if (!holdH) {
-                CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagH);
-            }
-            if constexpr (!kFastInfer) {
-                if (outH_ != 0) {
-                    SetFlag<HardEvent::MTE3_V>(6);
-                    stateReadLive_ = 1;
-                }
-            }
-        }
-        if constexpr (!kFastInfer) {
-            FlushH();
-            if (upload && holdH) {
-                CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagH0);
-                CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagH);
-            }
-        }
-    }
+    __aicore__ inline void ApplyPipelineD(uint32_t chunk);
 
 
 
@@ -1642,195 +1242,23 @@ private:
         }
     }
 
-    __aicore__ inline LocalTensor<float> PipelineQsAccumulator(uint32_t chunk)
-    {
-        return l0CQs_[chunk & 1U];
-    }
+    __aicore__ inline LocalTensor<float> PipelineQsAccumulator(uint32_t chunk);
 
-    __aicore__ inline int32_t PipelineQsReleaseEvent(uint32_t chunk) const
-    {
-        return 2 + 3 * static_cast<int32_t>(chunk & 1U);
-    }
+    __aicore__ inline int32_t PipelineQsReleaseEvent(uint32_t chunk) const;
 
-    __aicore__ inline void LoadPipelineHCols(uint32_t slot, LocalTensor<bfloat16_t> dst, uint32_t colFrac)
-    {
-        if constexpr (kFastInfer) {
-            LoadL1NzHCols(l1HPipe_[slot], dst, colFrac);
-        } else if (stateVFirst_ != 0) {
-            LoadL1NzHRows(l1HPipe_[slot], dst, colFrac);
-        } else {
-            LoadL1NzHCols(l1HPipe_[slot], dst, colFrac);
-        }
-    }
+    __aicore__ inline void LoadPipelineHCols(uint32_t slot, LocalTensor<bfloat16_t> dst, uint32_t colFrac);
 
-    __aicore__ inline bool PipelineStateVFirst() const
-    {
-        if constexpr (kFastInfer) {
-            return false;
-        } else {
-            return stateVFirst_ != 0;
-        }
-    }
+    __aicore__ inline bool PipelineStateVFirst() const;
 
-    // chunk64 AicWaitBoth / AicPublishToBoth for the Consumer's identical
-    // half-row AIVs.
-    __aicore__ inline void WaitBothAiv(uint16_t flag)
-    {
-        CrossCoreWaitFlag<0x4, PIPE_MTE1>(flag);
-        CrossCoreWaitFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(flag + kAiv1));
-    }
+    __aicore__ inline void WaitBothAiv(uint16_t flag);
 
-    __aicore__ inline void PublishBothAiv(uint16_t flag)
-    {
-        CrossCoreSetFlag<0x4, PIPE_FIX>(flag);
-        CrossCoreSetFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(flag + kAiv1));
-    }
+    __aicore__ inline void PublishBothAiv(uint16_t flag);
 
-    // chunk64 RunCubePrepare. M_MTE1(0) is the single cross-GEMM L0 token: the
-    // chunk-head wait retires the previous O GEMM, so every L0A/L0B slot is free.
-    // T@Kbg runs first so the W Fixpipe overlaps T@Vb; U stays in L0C for W@H.
-    // The W L1->L0A reload is deferred to RunPipelineAfterWu, so QS loads never
-    // queue behind the W Fixpipe on MTE1.
-    __aicore__ inline void RunPipelinePrepare(uint32_t chunk)
-    {
-        const uint32_t slot = chunk & 1U;
-        WaitBothAiv(kFlagQk);
-        WaitFlag<HardEvent::M_MTE1>(0);
-        WaitFlag<HardEvent::MTE2_MTE1>(slot);
-        LoadL1ToL0A(l1A_[slot], l0A_[0], kBt, kBt, false);
-        // T's only L1 read is retired; the pair+1 GM->L1 copy may reuse the slot.
-        SetFlag<HardEvent::MTE1_MTE2>(slot);
-        LoadL1ToL0B(l1Kbg_[slot], l0BHalf_[0], kDim, kBt, true);
-        SetFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::FIX_M>(1);
-        MmadL0ToL0C(l0A_[0], l0BHalf_[0], l0C1_, kBt, kDim, kBt, true);
-        LoadL1ToL0B(l1Vb_[slot], l0BHalf_[1], kDim, kBt, true);
-        SetFlag<HardEvent::M_FIX>(0);
-        WaitFlag<HardEvent::M_FIX>(0);
-        FixpipeBf16L1(l1W_[slot], l0C1_, kBt, kDim);
-        SetFlag<HardEvent::FIX_M>(1);
-        // Consumed before the W L1->L0A load in RunPipelineAfterWu.
-        SetFlag<HardEvent::FIX_MTE1>(0);
+    __aicore__ inline void RunPipelinePrepare(uint32_t chunk);
 
-        SetFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::FIX_M>(0);
-        MmadL0ToL0C(l0A_[0], l0BHalf_[1], l0C0_, kBt, kDim, kBt, true);
-        // T@Vb keeps bank 0 and l0C0 live until W@H accumulates onto U. Its
-        // completion is consumed in RunPipelineAfterWu, so QS issues under it.
-        SetFlag<HardEvent::M_MTE1>(0);
-        SetFlag<HardEvent::M_FIX>(0);
-    }
+    __aicore__ inline void RunPipelineQs(uint32_t chunk);
 
-    // chunk64 RunCubeQs: QExp sits in L0A bank 1 and the two H panels keep their
-    // own L0B slots, so neither load waits for the in-flight T@Vb.
-    __aicore__ inline void RunPipelineQs(uint32_t chunk)
-    {
-        const uint32_t slot = chunk & 1U;
-        LocalTensor<float> qs = PipelineQsAccumulator(chunk);
-        WaitBothAiv(kFlagQ);
-        WaitHForWH(true);
-        LoadL1ToL0A(l1Qexp_[slot], l0A_[1], kBt, kDim, false);
-        LoadPipelineHCols(slot, l0BHalf_[2], 0);
-        SetFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::MTE1_M>(0);
-        // Same-parity O Fixpipe (two chunks back) must retire before reinit.
-        WaitFlag<HardEvent::FIX_M>(PipelineQsReleaseEvent(chunk));
-        MmadL0ToL0C(l0A_[1], l0BHalf_[2], qs, kBt, 64, kDim, true);
-
-        WaitHForWH(false);
-        LoadPipelineHCols(slot, l0BHalf_[3], 4);
-        SetFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::MTE1_M>(0);
-        MmadL0ToL0C(l0A_[1], l0BHalf_[3], qs[kBt * 64], kBt, 64, kDim, true);
-    }
-
-    // chunk64 RunCubeAfterWu: W@H by H panel -> VNew halves; D by state-column
-    // panel, where D-C1 needs only VNewG-C1 for [K,V] state; then the full O.
-    __aicore__ inline void RunPipelineAfterWu(uint32_t chunk)
-    {
-        const uint32_t slot = chunk & 1U;
-        LocalTensor<float> qs = PipelineQsAccumulator(chunk);
-        const bool stateVFirst = PipelineStateVFirst();
-        WaitFlag<HardEvent::M_FIX>(0);
-        WaitFlag<HardEvent::M_MTE1>(0);
-        WaitFlag<HardEvent::FIX_MTE1>(0);
-        LoadL1ToL0A(l1W_[slot], l0A_[0], kBt, kDim, false);
-        SetFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::MTE1_M>(0);
-        MmadL0ToL0C(l0A_[0], l0BHalf_[2], l0C0_, kBt, 64, kDim, false);
-        SetFlag<HardEvent::M_MTE1>(0);
-        FixpipePipelineVnew(0, kFlagP);
-
-        WaitFlag<HardEvent::M_MTE1>(0);
-        SetFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::MTE1_M>(0);
-        MmadL0ToL0C(l0A_[0], l0BHalf_[3], l0C0_[kBt * 64], kBt, 64, kDim, false);
-        SetFlag<HardEvent::M_MTE1>(0);
-        FixpipePipelineVnew(64, kFlagP1);
-
-        // D[:, panel] = A^T @ B[:, panel] with the full 128-row A loaded once:
-        // [K,V] state uses A=K and B=VNewG; [V,K] uses A=VNewG and B=K, so its
-        // D-C1 needs both VNewG halves. Each AIV receives its 64 state rows.
-        constexpr uint32_t kPanelElems = static_cast<uint32_t>(kBt * 64);
-        constexpr uint32_t kL0CPanelElems = static_cast<uint32_t>(kDim * 64);
-        constexpr uint32_t kUbDPanelElems = 64U * 64U;
-        LocalTensor<bfloat16_t> dA = stateVFirst ? l1Vg_ : l1K_[slot];
-        LocalTensor<bfloat16_t> dB = stateVFirst ? l1K_[slot] : l1Vg_;
-        WaitBothAiv(kFlagV);
-        if (stateVFirst) {
-            WaitBothAiv(kFlagV1);
-        }
-        WaitFlag<HardEvent::M_MTE1>(0);
-        LoadL1ToL0A(dA, l0A_[0], kDim, kBt, true);
-        LoadL1ToL0B(dB, l0BHalf_[0], 64, kBt, true);
-        SetFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::FIX_M>(3);
-        MmadL0ToL0C(l0A_[0], l0BHalf_[0], l0CD_, kDim, 64, kBt, true);
-        SetFlag<HardEvent::M_MTE1>(0);
-        SetFlag<HardEvent::M_FIX>(0);
-        WaitFlag<HardEvent::M_FIX>(0);
-        FixpipeHalfFp32UbNz(ubDF_, l0CD_, kDim, 64);
-        SetFlag<HardEvent::FIX_M>(3);
-        PublishBothAiv(kFlagD);
-
-        // APrime lands behind QExp in bank 1 while D-C2 waits for its operand.
-        WaitFlag<HardEvent::MTE2_MTE1>(2U + slot);
-        LoadL1ToL0A(l1Attn_[slot], l0APrime_, kBt, kBt, false);
-        SetFlag<HardEvent::MTE1_MTE2>(2U + slot);
-        if (!stateVFirst) {
-            WaitBothAiv(kFlagV1);
-        }
-        LoadL1ToL0B(dB[kPanelElems], l0BHalf_[1], 64, kBt, true);
-        SetFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::FIX_M>(4);
-        MmadL0ToL0C(l0A_[0], l0BHalf_[1], l0CD_[kL0CPanelElems], kDim, 64, kBt, true);
-        // D-C1 retired, so W@H-C2 has released the second H slot for VNew.
-        WaitFlag<HardEvent::M_MTE1>(0);
-        WaitFlag<HardEvent::FIX_MTE1>(0);
-        WaitFlag<HardEvent::FIX_MTE1>(1);
-        LoadL1ToL0B(l1Vn_, l0BHalf_[3], kDim, kBt, true);
-        SetFlag<HardEvent::M_MTE1>(1);
-        SetFlag<HardEvent::M_FIX>(0);
-        WaitFlag<HardEvent::M_FIX>(0);
-        FixpipeHalfFp32UbNz(ubDF_[kUbDPanelElems], l0CD_[kL0CPanelElems], kDim, 64);
-        SetFlag<HardEvent::FIX_M>(4);
-        PublishBothAiv(kFlagD1);
-
-        WaitFlag<HardEvent::M_MTE1>(1);
-        SetFlag<HardEvent::MTE1_M>(0);
-        WaitFlag<HardEvent::MTE1_M>(0);
-        MmadL0ToL0C(l0APrime_, l0BHalf_[3], qs, kBt, kDim, kBt, false);
-        SetFlag<HardEvent::M_MTE1>(0);
-        SetFlag<HardEvent::M_FIX>(0);
-        WaitFlag<HardEvent::M_FIX>(0);
-        FixpipeHalfBf16(ubO_, qs, kBt, kDim, scale_);
-        SetFlag<HardEvent::FIX_M>(PipelineQsReleaseEvent(chunk));
-        PublishBothAiv(kFlagO);
-    }
+    __aicore__ inline void RunPipelineAfterWu(uint32_t chunk);
 
     // Columns 0-63. Panels 0-3 are copied before the second saxpy, so this half
     // runs while columns 64-127 are still being updated. W stays the full K.
@@ -1849,19 +1277,7 @@ private:
         MmadL0ToL0C(l0A_[0], l0B_[0], l0C0_, kBt, 64, kDim, false);
     }
 
-    // One W@H panel: FP32 rows to each AIV for VNewG, BF16 NZ to L1 for O.
-    __aicore__ inline void FixpipePipelineVnew(uint32_t col0, uint16_t flag)
-    {
-        SetFlag<HardEvent::M_FIX>(0);
-        WaitFlag<HardEvent::M_FIX>(0);
-        FixpipeHalfFp32(ubUF_[col0], l0C0_[col0 * kBt], kBt, 64, kDim);
-        PublishBothAiv(flag);
-        FixpipeBf16L1(l1Vn_[col0 * kBt], l0C0_[col0 * kBt], kBt, 64);
-        SetFlag<HardEvent::FIX_MTE1>(col0 == 0 ? 0 : 1);
-        if (col0 != 0) {
-            SetFlag<HardEvent::FIX_M>(0);
-        }
-    }
+    __aicore__ inline void FixpipePipelineVnew(uint32_t col0, uint16_t flag);
 
     // Columns 64-127, then the fixpipe of u is v_new. L0C is n-major, so those
     // columns of a [32, 128] tile start at 2048 floats.
@@ -2498,458 +1914,41 @@ private:
         WaitFlag<HardEvent::FIX_M>(1);
     }
 
-    __aicore__ inline void CompletePipelineNormalized(uint32_t first)
-    {
-        uint32_t nextPair = 0;
-        if (first < nChunk_) {
-            const uint32_t last = first + ((nChunk_ - 1U - first) >> 1U) * 2U;
-            nextPair = (last >> 1U) + 1U;
-        }
-        const uint32_t pairs = GlobalPairs();
-        for (uint32_t pair = nextPair; pair < pairs; ++pair) {
-            WaitPipeNormalizedCredit(pair, true);
-            SetPipeNormalized(pair, true);
-            WaitPipeNormalizedCredit(pair, false);
-            SetPipeNormalized(pair, false);
-        }
-        if (pairs >= 2U) {
-            WaitMode0<PIPE_MTE3>(kPipeKFlags[(pairs - 2U) & 1U]);
-            WaitMode0<PIPE_MTE3>(kPipeQFlags[(pairs - 2U) & 1U]);
-        }
-        if (pairs >= 1U) {
-            WaitMode0<PIPE_MTE3>(kPipeKFlags[(pairs - 1U) & 1U]);
-            WaitMode0<PIPE_MTE3>(kPipeQFlags[(pairs - 1U) & 1U]);
-        }
-    }
+    __aicore__ inline void CompletePipelineNormalized(uint32_t first);
 
-    __aicore__ inline uint32_t PipelinePairSlot(uint32_t chunk) const
-    {
-        return (chunk >> 1U) & 1U;
-    }
+    __aicore__ inline uint32_t PipelinePairSlot(uint32_t chunk) const;
 
-    __aicore__ inline uint32_t PipelineGateSlot(uint32_t chunk) const
-    {
-        return (chunk >> 1U) % 3U;
-    }
+    __aicore__ inline uint32_t PipelineGateSlot(uint32_t chunk) const;
 
-    __aicore__ inline void LoadPipelineProducerInputs(uint32_t chunk)
-    {
-        const uint32_t slot = PipelinePairSlot(chunk);
-        const uint32_t gateSlot = PipelineGateSlot(chunk);
-        const int32_t eventBase = static_cast<int32_t>(slot * 3U);
-        const int64_t qToken = qTokenBase_ + static_cast<int64_t>(chunk) * kBt;
-        const int64_t vToken = vTokenBase_ + static_cast<int64_t>(chunk) * kBt;
-        const uint32_t rows = ChunkRows(chunk);
-        if (rows != static_cast<uint32_t>(kBt)) {
-            Duplicate(pUbK_[slot], static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
-            Duplicate(pUbQ_[slot], static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
-            Duplicate(pUbG_[gateSlot], 0.f, static_cast<uint32_t>(kBt));
-            Duplicate(pUbRawBeta_[gateSlot], static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt));
-            SetFlag<HardEvent::V_MTE2>(5);
-            WaitFlag<HardEvent::V_MTE2>(5);
-        }
-        CopyGmToUbRelaxed(pUbK_[slot], kGm_, qToken * kDim, rows * static_cast<uint32_t>(kDim));
-        SetFlag<HardEvent::MTE2_V>(eventBase);
-        CopyGmToUbRelaxed(pUbG_[gateSlot], gGm_, vToken, rows);
-        CopyGmToUbRelaxed(pUbRawBeta_[gateSlot], betaGm_, vToken, rows);
-        SetFlag<HardEvent::MTE2_V>(eventBase + 1);
-        CopyGmToUbRelaxed(pUbQ_[slot], qGm_, qToken * kDim, rows * static_cast<uint32_t>(kDim));
-        SetFlag<HardEvent::MTE2_V>(eventBase + 2);
-    }
+    __aicore__ inline void LoadPipelineProducerInputs(uint32_t chunk);
 
-    __aicore__ inline void DrainPipelineProducerExport()
-    {
-        SetFlag<HardEvent::MTE3_V>(7);
-        WaitFlag<HardEvent::MTE3_V>(7);
-    }
+    __aicore__ inline void DrainPipelineProducerExport();
 
-    __aicore__ inline void PreparePipelineProducerK(uint32_t chunk)
-    {
-        const uint32_t slot = PipelinePairSlot(chunk);
-        const uint32_t gateSlot = PipelineGateSlot(chunk);
-        WaitFlag<HardEvent::MTE2_V>(static_cast<int32_t>(slot * 3U));
-        if constexpr (kFastInfer) {
-            L2NormNzVF(pUbK_[slot], pUbKHat_[slot]);
-        } else if (outL2_ != 0 && KeyOwner()) {
-            L2NormNzExportVF(pUbK_[slot], pUbKHat_[slot], pUbRstd_[gateSlot]);
-        } else {
-            L2NormNzVF(pUbK_[slot], pUbKHat_[slot]);
-        }
-        PublishPipelineProducerNorm(pUbKHat_[slot], l1PipeK_[PipelineL1Index(chunk)], normKGm_, chunk, true);
-        if constexpr (!kFastInfer) {
-            if (outL2_ != 0 && KeyOwner()) {
-                StoreHat(kHatGm_, kRstdGm_, pUbK_[slot], pUbRstd_[gateSlot], chunk);
-                DrainPipelineProducerExport();
-            }
-        }
-    }
+    __aicore__ inline void PreparePipelineProducerK(uint32_t chunk);
 
-    __aicore__ inline void PreparePipelineProducerGate(uint32_t chunk)
-    {
-        const uint32_t slot = PipelinePairSlot(chunk);
-        const uint32_t gateSlot = PipelineGateSlot(chunk);
-        WaitFlag<HardEvent::MTE2_V>(static_cast<int32_t>(slot * 3U + 1U));
-        if (allowNegEigval_ != 0) {
-            BetaSigmoidVF<true>(pUbRawBeta_[gateSlot], pUbBe_[gateSlot]);
-        } else {
-            BetaSigmoidVF<false>(pUbRawBeta_[gateSlot], pUbBe_[gateSlot]);
-        }
-        if constexpr (kFastInfer) {
-            CumsumExp2VF<false>(pUbG_[gateSlot], pUbEg_[gateSlot], ubSh_);
-        } else {
-            CumsumExp2VF<true>(pUbG_[gateSlot], pUbEg_[gateSlot], ubSh_);
-        }
-        const bool useDiff = EgUseDiff(pUbEg_[gateSlot]);
-        GateRatio32VF(pUbEg_[gateSlot], pUbRatio_[slot], useDiff);
-        if constexpr (!kFastInfer) {
-            const int64_t token = vTokenBase_ + static_cast<int64_t>(chunk) * kBt;
-            const uint32_t rows = ChunkRows(chunk);
-            if (outGA_ != 0) {
-                CopyUbToGmCount(gCumsumGm_, pUbG_[gateSlot], token, rows);
-            }
-            if (outBeta_ != 0) {
-                CopyUbToGmCount(betaEffGm_, pUbBe_[gateSlot], token, rows);
-            }
-            if (outGA_ != 0 || outBeta_ != 0) {
-                DrainPipelineProducerExport();
-            }
-        }
-    }
+    __aicore__ inline void PreparePipelineProducerGate(uint32_t chunk);
 
-    __aicore__ inline void PreparePipelineProducerQ(uint32_t chunk)
-    {
-        const uint32_t slot = PipelinePairSlot(chunk);
-        const uint32_t gateSlot = PipelineGateSlot(chunk);
-        WaitFlag<HardEvent::MTE2_V>(static_cast<int32_t>(slot * 3U + 2U));
-        if constexpr (kFastInfer) {
-            L2NormNzVF(pUbQ_[slot], pUbQHat_[slot]);
-        } else if (outL2_ != 0 && KeyOwner()) {
-            L2NormNzExportVF(pUbQ_[slot], pUbQHat_[slot], pUbRstd_[gateSlot]);
-        } else {
-            L2NormNzVF(pUbQ_[slot], pUbQHat_[slot]);
-        }
-        PublishPipelineProducerNorm(pUbQHat_[slot], l1PipeQ_[PipelineL1Index(chunk)], normQGm_, chunk, false);
-        if constexpr (!kFastInfer) {
-            if (outL2_ != 0 && KeyOwner()) {
-                StoreHat(qHatGm_, qRstdGm_, pUbQ_[slot], pUbRstd_[gateSlot], chunk);
-                DrainPipelineProducerExport();
-            }
-        }
-    }
+    __aicore__ inline void PreparePipelineProducerQ(uint32_t chunk);
 
-    __aicore__ inline void PreparePipelineProducerInputs(uint32_t chunk)
-    {
-        PreparePipelineProducerK(chunk);
-        PreparePipelineProducerGate(chunk);
-        PreparePipelineProducerQ(chunk);
-        // K/Q L1 and GM records are dead before normalized UB becomes L/X.
-        SetFlag<HardEvent::MTE3_V>(PipelinePairSlot(chunk));
-    }
+    __aicore__ inline void PreparePipelineProducerInputs(uint32_t chunk);
 
-    __aicore__ inline void BuildPipelineProducerInverse(uint32_t chunk)
-    {
-        const uint32_t pair = chunk >> 1U;
-        const uint32_t slot = PipelinePairSlot(chunk);
-        const uint32_t gateSlot = PipelineGateSlot(chunk);
-        WaitFlag<HardEvent::MTE3_V>(slot);
-        LowerFromRatio32VF(ubKkt_, pUbBe_[gateSlot], pUbRatio_[slot], pUbL_[slot]);
-        Solve32VF((__ubuf__ float *)pUbL_[slot].GetPhyAddr(), (__ubuf__ float *)pUbX_[slot].GetPhyAddr(),
-                  (__ubuf__ float *)ubEye_.GetPhyAddr());
-        if (pair >= 2U) {
-            WaitFlag<HardEvent::MTE3_V>(2U + slot);
-        }
-        Cast(pUbABf_[slot], pUbX_[slot], RoundMode::CAST_RINT, kBt * kBt);
-        SetFlag<HardEvent::V_MTE3>(0);
-        WaitFlag<HardEvent::V_MTE3>(0);
-        DataCopy(tGm_[RecordElem(chunk, kBt * kBt)], pUbABf_[slot], kBt * kBt);
-        CrossCoreSetFlag<0x2, PIPE_MTE3>(kPipeTPairDone);
-        if constexpr (!kFastInfer) {
-            if (outGA_ != 0) {
-                // No drain: this MTE3 read precedes the slot's output release,
-                // which the pair+2 Cast waits before rewriting pUbABf_.
-                const int64_t token = vTokenBase_ + static_cast<int64_t>(chunk) * kBt;
-                CopyUbToGmCount(aGm_, pUbABf_[slot], token * kBt,
-                                ChunkRows(chunk) * static_cast<uint32_t>(kBt));
-            }
-        }
-    }
+    __aicore__ inline void BuildPipelineProducerInverse(uint32_t chunk);
 
-    __aicore__ inline void BuildPipelineProducerAPrime(uint32_t chunk)
-    {
-        const uint32_t slot = PipelinePairSlot(chunk);
-        CrossCoreWaitFlag<0x4, PIPE_V>(kFlagAttn);
-        APrimeFromRatio32VF(ubQk_, pUbRatio_[slot], pUbAPrime_[slot]);
-        SetFlag<HardEvent::V_MTE3>(0);
-        WaitFlag<HardEvent::V_MTE3>(0);
-        DataCopy(attnGm_[RecordElem(chunk, kBt * kBt)], pUbAPrime_[slot], kBt * kBt);
-        SetFlag<HardEvent::MTE3_V>(2U + slot);
-        CrossCoreSetFlag<0x2, PIPE_MTE3>(kPipeAttnPairDone);
-    }
+    __aicore__ inline void BuildPipelineProducerAPrime(uint32_t chunk);
 
-    __aicore__ inline void RunPipelineProducerAiv()
-    {
-        GenAuxMatrixVF(ubSh_, ubEye_);
-        const uint32_t first = sub_;
-        if (first < nChunk_) {
-            LoadPipelineProducerInputs(first);
-            PreparePipelineProducerInputs(first);
-            if (first + 2U < nChunk_) {
-                LoadPipelineProducerInputs(first + 2U);
-            }
-            for (uint32_t chunk = first; chunk < nChunk_; chunk += 2U) {
-                if (chunk + 2U < nChunk_) {
-                    PreparePipelineProducerInputs(chunk + 2U);
-                }
-                if (chunk + 4U < nChunk_) {
-                    LoadPipelineProducerInputs(chunk + 4U);
-                }
-                CrossCoreWaitFlag<0x4, PIPE_V>(kFlagKkt);
-                BuildPipelineProducerInverse(chunk);
-                BuildPipelineProducerAPrime(chunk);
-            }
-            const uint32_t last = first + ((nChunk_ - 1U - first) >> 1U) * 2U;
-            if (last >= first + 2U) {
-                const uint32_t previousSlot = PipelinePairSlot(last - 2U);
-                WaitFlag<HardEvent::MTE3_V>(2U + previousSlot);
-            }
-            WaitFlag<HardEvent::MTE3_V>(2U + PipelinePairSlot(last));
-        }
-        if (sub_ == 1U && (nChunk_ & 1U) != 0U) {
-            CrossCoreSetFlag<0x2, PIPE_MTE3>(kPipeTPairDone);
-            CrossCoreSetFlag<0x2, PIPE_MTE3>(kPipeAttnPairDone);
-        }
-        CompletePipelineNormalized(first);
-        if constexpr (!kFastInfer) {
-            DrainExport();
-        }
-    }
+    __aicore__ inline void RunPipelineProducerAiv();
 
-    __aicore__ inline void RunPipelineProducerAic()
-    {
-        SetFlag<HardEvent::M_MTE1>(0);
-        SetFlag<HardEvent::FIX_M>(0);
-        const uint32_t pairs = GlobalPairs();
-        const uint32_t localPairs = (nChunk_ + 1U) >> 1U;
-        for (uint32_t pair = 0; pair < pairs; ++pair) {
-            WaitPipeTCredit(pair);
-            WaitPipeAttnCredit(pair);
-            for (uint32_t lane = 0; lane < 2U; ++lane) {
-                const uint32_t chunk = 2U * pair + lane;
-                if (chunk < nChunk_) {
-                    Kkt(chunk, static_cast<uint8_t>(lane));
-                }
-            }
-            for (uint32_t lane = 0; lane < 2U; ++lane) {
-                const uint32_t chunk = 2U * pair + lane;
-                if (chunk < nChunk_) {
-                    Qk(chunk, static_cast<uint8_t>(lane));
-                }
-            }
-            if (pair < localPairs) {
-                CrossCoreWaitFlag<0x2, PIPE_MTE2>(kPipeTPairDone);
-            }
-            SetPipeT(pair);
-            if (pair < localPairs) {
-                // Also releases owner KKT/QK UB before the next pair's FIX.
-                CrossCoreWaitFlag<0x2, PIPE_FIX>(kPipeAttnPairDone);
-            }
-            SetPipeAttn(pair);
-        }
-        if (pairs >= 2U) {
-            WaitMode0<PIPE_MTE2>(kPipeTFlags[(pairs - 2U) & 1U]);
-            WaitMode0<PIPE_FIX>(kPipeAttnFlags[(pairs - 2U) & 1U]);
-        }
-        if (pairs >= 1U) {
-            WaitMode0<PIPE_MTE2>(kPipeTFlags[(pairs - 1U) & 1U]);
-            WaitMode0<PIPE_FIX>(kPipeAttnFlags[(pairs - 1U) & 1U]);
-        }
-        WaitFlag<HardEvent::M_MTE1>(0);
-        WaitFlag<HardEvent::FIX_M>(0);
-    }
+    __aicore__ inline void RunPipelineProducerAic();
 
-    __aicore__ inline void LoadPipelineMatrix(uint32_t pair, bool isT)
-    {
-        const uint32_t even = 2U * pair;
-        const uint32_t eventBase = isT ? 0U : 2U;
-        if (isT) {
-            JoinPipeT(pair);
-        } else {
-            JoinPipeAttn<PIPE_MTE2>(pair);
-        }
-        for (uint32_t lane = 0; lane < 2U; ++lane) {
-            const uint32_t chunk = even + lane;
-            if (chunk < nChunk_ && chunk >= 2U) {
-                WaitFlag<HardEvent::MTE1_MTE2>(eventBase + lane);
-            }
-        }
-        for (uint32_t lane = 0; lane < 2U; ++lane) {
-            const uint32_t chunk = even + lane;
-            if (chunk < nChunk_) {
-                LocalTensor<bfloat16_t> dst = isT ? l1A_[lane] : l1Attn_[lane];
-                GlobalTensor<bfloat16_t> &src = isT ? tGm_ : attnGm_;
-                const int64_t offset = RecordElem(chunk, kBt * kBt);
-                if (isT) {
-                    CopyGmNdToL1(dst, src, offset, kBt, kBt);
-                } else {
-                    DataCopy(dst, src[offset], kBt * kBt);
-                }
-                SetFlag<HardEvent::MTE2_MTE1>(eventBase + lane);
-            }
-        }
-    }
+    __aicore__ inline void LoadPipelineMatrix(uint32_t pair, bool isT);
 
-    __aicore__ inline void DrainPipelineMatrixReleases()
-    {
-        if (nChunk_ >= 1U) {
-            WaitFlag<HardEvent::MTE1_MTE2>(0);
-            WaitFlag<HardEvent::MTE1_MTE2>(2);
-        }
-        if (nChunk_ >= 2U) {
-            WaitFlag<HardEvent::MTE1_MTE2>(1);
-            WaitFlag<HardEvent::MTE1_MTE2>(3);
-        }
-    }
+    __aicore__ inline void DrainPipelineMatrixReleases();
 
-    __aicore__ inline void RunPipelineConsumerAic()
-    {
-        SetFlag<HardEvent::M_MTE1>(0);
-        for (uint32_t event = 0; event < kPipelineFixEventCount; ++event) {
-            SetFlag<HardEvent::FIX_M>(event);
-        }
-        PrimePipeTA();
-        for (uint32_t chunk = 0; chunk < maxChunks_; ++chunk) {
-            if ((chunk & 1U) == 0U) {
-                const uint32_t pair = chunk >> 1U;
-                if (chunk < nChunk_) {
-                    LoadPipelineMatrix(pair, true);
-                    LoadPipelineMatrix(pair, false);
-                } else {
-                    JoinPipeT(pair);
-                    JoinPipeAttn<PIPE_FIX>(pair);
-                }
-            }
-            if (chunk >= nChunk_) {
-                continue;
-            }
-            RunPipelinePrepare(chunk);
-            RunPipelineQs(chunk);
-            RunPipelineAfterWu(chunk);
-        }
-        DrainPipelineMatrixReleases();
-        WaitFlag<HardEvent::M_MTE1>(0);
-        for (uint32_t event = 0; event < kPipelineFixEventCount; ++event) {
-            WaitFlag<HardEvent::FIX_M>(event);
-        }
-    }
+    __aicore__ inline void RunPipelineConsumerAic();
 
-    __aicore__ inline void RunPipelineConsumerAiv()
-    {
-        GenAuxMatrixVF(ubSh_, ubEye_);
-        PrimePipeNormalized();
-        SetFlag<HardEvent::MTE3_MTE2>(1);
-        SetFlag<HardEvent::MTE3_MTE2>(2);
-        if (nChunk_ == 0U) {
-            const int64_t elem = StateElem();
-            FillEmptyUbD();
-            FinishEmptyStore();
-            EmitPreparedState(elem);
-        } else {
-            // chunk64 RunAivPrologue: gates/V first, initial state in flight
-            // behind them, chunk-0 operands published before H.
-            PrimePipelineUbReleases();
-            IssuePipelineGate(0);
-            IssuePipelineV(0);
-            PreparePipelineGate(0);
-            IssuePipelineInitialState();
-            if (nChunk_ > 1U) {
-                IssuePipelineGate(1);
-                IssuePipelineV(1);
-            }
-            ComputePipelineVb(0);
-            IssuePipelineNormalizedPair(0);
-            ComputePipelineKbg(0);
-            UploadPipelineOperands(0);
-            ConvertPipelineInitialState();
-            UploadH();
-            PreparePipelineDecay(0);
-        }
-        for (uint32_t chunk = 0; chunk < maxChunks_; ++chunk) {
-            const bool valid = chunk < nChunk_;
-            const uint32_t next = chunk + 1U;
-            if (valid) {
-                if (next < nChunk_) {
-                    PreparePipelineGate(next);
-                    if ((next & 1U) == 0U) {
-                        IssuePipelineNormalizedPair(next);
-                    }
-                }
-                if (chunk + 2U < nChunk_) {
-                    IssuePipelineGate(chunk + 2U);
-                    IssuePipelineV(chunk + 2U);
-                }
-                if (next < nChunk_) {
-                    ComputePipelineVb(next);
-                    ComputePipelineKbg(next);
-                }
-                if constexpr (!kFastInfer) {
-                    StoreH(chunk);
-                }
-                LocalTensor<float> egNow = ubGateEg_[chunk % 3U];
-                CrossCoreWaitFlag<0x4, PIPE_V>(kFlagP);
-                EmitPipelineV(egNow, pipelineUseDiff_, 0);
-                CrossCoreWaitFlag<0x4, PIPE_V>(kFlagP1);
-                EmitPipelineV(egNow, pipelineUseDiff_, 64);
-                if (next < nChunk_) {
-                    UploadPipelineOperands(next);
-                }
-                ApplyPipelineD(chunk);
-                CrossCoreWaitFlag<0x4, PIPE_MTE3>(kFlagO);
-                StoreOutput(chunk);
-            } else if ((chunk & 1U) == 0U) {
-                JoinPipeNormalized(chunk >> 1U, true);
-                JoinPipeNormalized(chunk >> 1U, false);
-            }
-        }
-        if (nChunk_ >= 1U) {
-            WaitFlag<HardEvent::V_MTE2>(0);
-            WaitFlag<HardEvent::V_MTE2>(3);
-        }
-        if (nChunk_ >= 2U) {
-            WaitFlag<HardEvent::V_MTE2>(1);
-            WaitFlag<HardEvent::V_MTE2>(4);
-        }
-        WaitFlag<HardEvent::MTE3_MTE2>(1);
-        WaitFlag<HardEvent::MTE3_MTE2>(2);
-        if (nChunk_ > 0U) {
-            DrainPipelineUbReleases();
-            StoreState(StateElem());
-        }
-        if constexpr (!kFastInfer) {
-            DrainExport();
-        }
-    }
+    __aicore__ inline void RunPipelineConsumerAiv();
 
-    __aicore__ inline void ProcessPipeline()
-    {
-        if (!hasWork_) {
-            return;
-        }
-        if (isProducer_) {
-            if ASCEND_IS_AIV {
-                RunPipelineProducerAiv();
-            }
-            if ASCEND_IS_AIC {
-                RunPipelineProducerAic();
-            }
-        } else {
-            if ASCEND_IS_AIV {
-                RunPipelineConsumerAiv();
-            }
-            if ASCEND_IS_AIC {
-                RunPipelineConsumerAic();
-            }
-        }
-    }
+    __aicore__ inline void ProcessPipeline();
 
     OnChipBuffer buf;
     GlobalTensor<bfloat16_t> qGm_, kGm_, vGm_, betaGm_, oGm_, stateGm_, initGm_;
@@ -3054,5 +2053,7 @@ private:
 };
 
 }  // namespace GdnFwd32
+
+#include "../chunk_32_sparse/sparse_pipeline.h"
 
 #endif

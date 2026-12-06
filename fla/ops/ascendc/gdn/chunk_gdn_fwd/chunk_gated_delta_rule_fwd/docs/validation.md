@@ -169,3 +169,26 @@ The development host is macOS without `ccec`, `ascendc++`, an Ascend toolkit or 
 | General template | `--export-intermediates`, strong gate, GVA `Hk=1,Hv=4`, allowNegEigval with BF16 and FP32 initial/final state | Pending |
 | stateVFirst | same lightweight case as before; previously a pre-existing failure, record whether the mismatch counts change | Pending |
 | Performance | msprof `B=1,Hk=Hv=16,T=8192`, compare with the 465.666 us diagnostic record | Pending |
+
+## 2026-12-06 chunk32 sparse-only module split
+
+### Scope and implementation trace
+
+- Only the chunk32 `pipeline=1` Producer/Consumer route is split. The legacy grid-stride route, public entry, host tiling, CPU golden, VF primitives and matmul primitives retain their behavior and ownership.
+- `chunk_32_sparse/sparse_memory.h` owns pipeline generation IDs and Producer/Consumer memory maps; `sparse_sync.h` owns generation credits and both-AIV publication; `sparse_producer.h` and `sparse_consumer.h` own their role schedules; `sparse_pipeline.h` owns role dispatch. The review map is in `chunk_32_sparse/gdn_fwd.md`.
+- Shared UB/L1 constants moved to `chunk_gated_delta_rule_fwd_32_layout.h` so sparse aliases include their dependencies explicitly. Shared `Kernel` state and legacy methods remain in the original header.
+- Fifty-seven sparse-only member definitions moved to out-of-class template definitions. A source audit confirmed that all 75 remaining legacy/shared method bodies are byte-identical and every moved body occurs exactly once with only member qualification and whitespace changes. No Stage, event, pipe, address, loop bound or statement order changed.
+
+### Checks and environment limit
+
+| Check | Result |
+| --- | --- |
+| Pre-refactor Ascend 950 single-operator package build | Passed after selecting the repository-required Catlass `3a6b66970ea1469fb566eb5f50afa9a469606e92` |
+| Post-refactor Ascend 950 single-operator package build | Passed |
+| Legacy/shared and moved-body source audit | Passed: 75 unchanged bodies, 57 sparse definitions moved once |
+| `tests/compare_contract.py` | Passed |
+| `git diff --check` | Passed |
+| Run-package installation | Blocked: the active Python 3.12 environment has `fla_npu` but no `fla_npu_opp_manage`; incremental installation stopped before overwriting the base |
+| Device accuracy, determinism, MSS and performance | Not run for this refactor because the freshly built package could not be installed in the active environment |
+
+This is a code-organization change only. The successful device results from earlier sections are not represented as post-refactor regression evidence; a fresh install and the established `--repeat 1` lightweight matrix remain required before device validation can be claimed.
