@@ -3,8 +3,9 @@
  * CANN Open Software License Agreement Version 2.0.
  *
  * Vector primitives owned by the chunk32 sparse Producer/Consumer path.
- * VNew follows chunk64: per-row decay is prepared once, then reused by both
- * 64-column panels. No function here is shared with the legacy chunk32 VF.
+ * VNew follows gdn_fwd_chunk_64_dev: per-row decay is prepared once, then
+ * reused by both 64-column panels. U uses AIV-local rows; decay uses global
+ * rows. No function here is shared with the legacy chunk32 VF implementation.
  */
 
 #ifndef GDN_CHUNK32_SPARSE_VF_H
@@ -924,7 +925,7 @@ __aicore__ inline void VnewDecayVF(LocalTensor<float> &decay, LocalTensor<float>
 }
 
 // chunk64 Right64NzVF, adapted to 16 ND rows per AIV and two 64-column panels.
-// firstRow selects this AIV's gate rows; output rows remain local 0..15.
+// U is indexed by the AIV-local row 0..15; only decay uses the global row.
 __aicore__ inline void Right32NzVF(LocalTensor<float> &u, LocalTensor<bfloat16_t> &right,
                                    LocalTensor<float> &decay, uint32_t firstRow, uint32_t col0)
 {
@@ -939,7 +940,7 @@ __aicore__ inline void Right32NzVF(LocalTensor<float> &u, LocalTensor<bfloat16_t
         const uint32_t panel0 = (col0 / 16U) * (16U * static_cast<uint32_t>(kHalfNzBlkStride));
         RegTensor<float> u0, scale;
         for (uint16_t row = 0; row < 16; ++row) {
-            LoadAlign(u0, uAddr + (firstRow + row) * kDim + col0);
+            LoadAlign(u0, uAddr + static_cast<uint32_t>(row) * kDim + col0);
             LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, dAddr + firstRow + row);
             Mul(u0, u0, scale, all);
             StoreBf16Nz64(rAddr + panel0, row, u0, all, m64,
