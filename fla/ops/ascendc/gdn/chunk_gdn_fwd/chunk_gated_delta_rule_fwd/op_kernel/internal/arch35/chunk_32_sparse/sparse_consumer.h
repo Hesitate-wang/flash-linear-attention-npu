@@ -17,7 +17,15 @@ using namespace AscendC;
 template <bool kFastInfer>
 __aicore__ inline void Kernel<kFastInfer>::PreparePipelineDecay(uint32_t chunk)
 {
-    pipelineDecay_ = DecayOf(ubGateEg_[chunk % 3U], pipelineUseDiff_);
+    const uint32_t slot = chunk % 3U;
+    pipelineDecay_ = DecayOf(ubGateEg_[slot], pipelineUseDiff_);
+    // The raw gate is dead after cumsum. Reuse it for the 32 decay factors;
+    // chunk+3 reloads this slot only after both current VNew panels consumed it.
+    if (pipelineUseDiff_) {
+        Sparse::VnewDecayVF<true>(ubGateG_[slot], ubGateEg_[slot]);
+    } else {
+        Sparse::VnewDecayVF<false>(ubGateG_[slot], ubGateEg_[slot]);
+    }
 }
 
 // chunk64 LoadInitialState/ConvertInitialState: the GM read rides MTE2
@@ -39,7 +47,15 @@ template <bool kFastInfer>
 __aicore__ inline void Kernel<kFastInfer>::ConvertPipelineInitialState()
 {
     if (hasInitial_ != 0) {
-        ConvertInitial(2);
+        constexpr uint32_t nElem = 64 * 128;
+        WaitFlag<HardEvent::MTE2_V>(2);
+        if (initialFp32_ == 0) {
+            Sparse::NdToPanels(ubState_, ubD_);
+            Cast(ubStateF_, ubState_, RoundMode::CAST_NONE, nElem);
+        } else {
+            Sparse::NdFp32ToPanels(ubStateF_, ubNdF_);
+            Cast(ubState_, ubStateF_, RoundMode::CAST_RINT, nElem);
+        }
     }
     SetFlag<HardEvent::V_MTE3>(1);
 }
@@ -70,11 +86,15 @@ __aicore__ inline void Kernel<kFastInfer>::PreparePipelineGate(uint32_t chunk)
     const uint32_t slot = chunk % 3U;
     WaitFlag<HardEvent::MTE2_V>(7);
     if (allowNegEigval_ != 0) {
-        BetaSigmoidVF<true>(ubGateBeta_[slot], ubGateBe_[slot]);
+        Sparse::BetaSigmoidVF<true>(ubGateBeta_[slot], ubGateBe_[slot]);
     } else {
-        BetaSigmoidVF<false>(ubGateBeta_[slot], ubGateBe_[slot]);
+        Sparse::BetaSigmoidVF<false>(ubGateBeta_[slot], ubGateBe_[slot]);
     }
-    RunCumsum(ubGateG_[slot], ubGateEg_[slot]);
+    if constexpr (kFastInfer) {
+        Sparse::CumsumExp2VF<false>(ubGateG_[slot], ubGateEg_[slot], ubSh_);
+    } else {
+        Sparse::CumsumExp2VF<true>(ubGateG_[slot], ubGateEg_[slot], ubSh_);
+    }
 }
 
 template <bool kFastInfer>
@@ -106,7 +126,7 @@ __aicore__ inline void Kernel<kFastInfer>::ComputePipelineVb(uint32_t chunk)
     const uint32_t gateSlot = chunk % 3U;
     WaitFlag<HardEvent::MTE2_V>(3U + 3U * vSlot);
     WaitFlag<HardEvent::MTE3_V>(kPipeVbRelease);
-    ScaleRowsVF(ubVHalf_[vSlot], ubGateBe_[gateSlot],
+    Sparse::ScaleRowsVF(ubVHalf_[vSlot], ubGateBe_[gateSlot],
                 reinterpret_cast<__ubuf__ bfloat16_t *>(ubVnz_.GetPhyAddr()),
                 sub_ * 16U, 16U, kHalfNzBlkStride);
     SetFlag<HardEvent::V_MTE2>(vSlot);
@@ -150,13 +170,13 @@ __aicore__ inline void Kernel<kFastInfer>::ComputePipelineKbg(uint32_t chunk)
     const uint32_t slot = chunk & 1U;
     WaitFlag<HardEvent::MTE2_V>(slot);
     WaitFlag<HardEvent::MTE3_V>(kPipeKbgRelease);
-    ScaleNz32VF<true, true>(cUbKnz_[slot], ubKbg_, ubGateEg_[gateSlot], ubGateBe_[gateSlot],
+    Sparse::ScaleNz32VF<true, true>(cUbKnz_[slot], ubKbg_, ubGateEg_[gateSlot], ubGateBe_[gateSlot],
                             sub_ * 16U, 16U, kHalfNzBlkStride);
 }
 
-// chunk64 UploadNextVb + UploadNormalizedK + ConsumeNormalizedQ. One mode-4
-// flag covers Vb/K/Kbg (chunk64 U+W: U precedes W on MTE3, so the W wait
-// already implies U); QExp has its own flag consumed only before QS.
+// chunk64 UploadNextVb + UploadNormalizedK + ConsumeNormalizedQ. Vb and
+// K/Kbg have independent consumers and readiness flags; QExp has its own flag
+// consumed only before QS.
 template <bool kFastInfer>
 __aicore__ inline void Kernel<kFastInfer>::UploadPipelineOperands(uint32_t chunk)
 {
@@ -167,6 +187,7 @@ __aicore__ inline void Kernel<kFastInfer>::UploadPipelineOperands(uint32_t chunk
     WaitFlag<HardEvent::V_MTE3>(0);
     CopyHalfNz(l1Vb_[slot], ubVnz_, row0);
     SetFlag<HardEvent::MTE3_V>(kPipeVbRelease);
+    CrossCoreSetFlag<0x4, PIPE_MTE3>(static_cast<uint16_t>(kFlagVb + sub_ * kAiv1));
     CopyHalfNz(l1K_[slot], cUbKnz_[slot], row0);
     // The K UB slot is free for the chunk+2 normalized load right after
     // its own upload; it no longer trails the QExp upload.
@@ -177,7 +198,7 @@ __aicore__ inline void Kernel<kFastInfer>::UploadPipelineOperands(uint32_t chunk
 
     WaitFlag<HardEvent::MTE2_V>(4U + slot);
     WaitFlag<HardEvent::MTE3_V>(kPipeQexpRelease);
-    ScaleNz32VF<false, false>(cUbQnz_[slot], ubQexp_, ubGateEg_[gateSlot], ubGateBe_[gateSlot],
+    Sparse::ScaleNz32VF<false, false>(cUbQnz_[slot], ubQexp_, ubGateEg_[gateSlot], ubGateBe_[gateSlot],
                               sub_ * 16U, 16U, kHalfNzBlkStride);
     // QExp's Vector read is the Q UB slot's last use.
     SetFlag<HardEvent::V_MTE2>(3U + slot);
@@ -205,10 +226,10 @@ __aicore__ inline void Kernel<kFastInfer>::DrainPipelineUbReleases()
 }
 
 template <bool kFastInfer>
-__aicore__ inline void Kernel<kFastInfer>::EmitPipelineV(LocalTensor<float> eg, bool useDiff, uint32_t col0)
+__aicore__ inline void Kernel<kFastInfer>::EmitPipelineV(LocalTensor<float> decay, uint32_t col0)
 {
     const uint32_t row0 = sub_ * 16U;
-    VnewHalfVF<float, false>(ubUF_, eg, ubVn_, ubVg_, row0, 0, 16, useDiff, col0, 64);
+    Sparse::Right32NzVF(ubUF_, ubVg_, decay, row0, col0);
     SetFlag<HardEvent::V_MTE3>(4);
     WaitFlag<HardEvent::V_MTE3>(4);
     CopyHalfNz(l1Vg_, ubVg_, row0, col0, 64);
@@ -225,7 +246,7 @@ __aicore__ inline void Kernel<kFastInfer>::ApplyPipelineD(uint32_t chunk)
         holdH = stateVFirst_ != 0 && outH_ != 0;
     }
     CrossCoreWaitFlag<0x4, PIPE_V>(kFlagD);
-    SaxpyStateVF(ubStateF_, ubState_, ubDF_, decay, 0, 8);
+    Sparse::SaxpyStateVF(ubStateF_, ubState_, ubDF_, decay, 0, 8);
     SetFlag<HardEvent::V_MTE3>(1);
     if (upload) {
         WaitFlag<HardEvent::V_MTE3>(1);
@@ -237,7 +258,7 @@ __aicore__ inline void Kernel<kFastInfer>::ApplyPipelineD(uint32_t chunk)
     }
 
     CrossCoreWaitFlag<0x4, PIPE_V>(kFlagD1);
-    SaxpyStateVF(ubStateF_, ubState_, ubDF_, decay, 8, 8);
+    Sparse::SaxpyStateVF(ubStateF_, ubState_, ubDF_, decay, 8, 8);
     SetFlag<HardEvent::V_MTE3>(2);
     if (upload) {
         WaitFlag<HardEvent::V_MTE3>(2);
@@ -277,11 +298,11 @@ template <bool kFastInfer>
 __aicore__ inline void Kernel<kFastInfer>::LoadPipelineHCols(uint32_t slot, LocalTensor<bfloat16_t> dst, uint32_t colFrac)
 {
     if constexpr (kFastInfer) {
-        LoadL1NzHCols(l1HPipe_[slot], dst, colFrac);
+        Sparse::LoadL1NzHCols(l1HPipe_[slot], dst, colFrac);
     } else if (stateVFirst_ != 0) {
-        LoadL1NzHRows(l1HPipe_[slot], dst, colFrac);
+        Sparse::LoadL1NzHRows(l1HPipe_[slot], dst, colFrac);
     } else {
-        LoadL1NzHCols(l1HPipe_[slot], dst, colFrac);
+        Sparse::LoadL1NzHCols(l1HPipe_[slot], dst, colFrac);
     }
 }
 
@@ -307,18 +328,19 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelinePrepare(uint32_t chunk)
     WaitBothAiv(kFlagQk);
     WaitFlag<HardEvent::M_MTE1>(0);
     WaitFlag<HardEvent::MTE2_MTE1>(slot);
-    LoadL1ToL0A(l1A_[slot], l0A_[0], kBt, kBt, false);
+    Sparse::LoadL1ToL0A(l1A_[slot], l0A_[0], kBt, kBt, false);
     // T's only L1 read is retired; the pair+1 GM->L1 copy may reuse the slot.
     SetFlag<HardEvent::MTE1_MTE2>(slot);
-    LoadL1ToL0B(l1Kbg_[slot], l0BHalf_[0], kDim, kBt, true);
+    Sparse::LoadL1ToL0B(l1Kbg_[slot], l0BHalf_[0], kDim, kBt, true);
     SetFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::FIX_M>(1);
-    MmadL0ToL0C(l0A_[0], l0BHalf_[0], l0C1_, kBt, kDim, kBt, true);
-    LoadL1ToL0B(l1Vb_[slot], l0BHalf_[1], kDim, kBt, true);
+    Sparse::MmadL0ToL0C(l0A_[0], l0BHalf_[0], l0C1_, kBt, kDim, kBt, true);
+    WaitBothAiv(kFlagVb);
+    Sparse::LoadL1ToL0B(l1Vb_[slot], l0BHalf_[1], kDim, kBt, true);
     SetFlag<HardEvent::M_FIX>(0);
     WaitFlag<HardEvent::M_FIX>(0);
-    FixpipeBf16L1(l1W_[slot], l0C1_, kBt, kDim);
+    Sparse::FixpipeBf16L1(l1W_[slot], l0C1_, kBt, kDim);
     SetFlag<HardEvent::FIX_M>(1);
     // Consumed before the W L1->L0A load in RunPipelineAfterWu.
     SetFlag<HardEvent::FIX_MTE1>(0);
@@ -326,7 +348,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelinePrepare(uint32_t chunk)
     SetFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::FIX_M>(0);
-    MmadL0ToL0C(l0A_[0], l0BHalf_[1], l0C0_, kBt, kDim, kBt, true);
+    Sparse::MmadL0ToL0C(l0A_[0], l0BHalf_[1], l0C0_, kBt, kDim, kBt, true);
     // T@Vb keeps bank 0 and l0C0 live until W@H accumulates onto U. Its
     // completion is consumed in RunPipelineAfterWu, so QS issues under it.
     SetFlag<HardEvent::M_MTE1>(0);
@@ -342,19 +364,19 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineQs(uint32_t chunk)
     LocalTensor<float> qs = PipelineQsAccumulator(chunk);
     WaitBothAiv(kFlagQ);
     WaitHForWH(true);
-    LoadL1ToL0A(l1Qexp_[slot], l0A_[1], kBt, kDim, false);
+    Sparse::LoadL1ToL0A(l1Qexp_[slot], l0A_[1], kBt, kDim, false);
     LoadPipelineHCols(slot, l0BHalf_[2], 0);
     SetFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::MTE1_M>(0);
     // Same-parity O Fixpipe (two chunks back) must retire before reinit.
     WaitFlag<HardEvent::FIX_M>(PipelineQsReleaseEvent(chunk));
-    MmadL0ToL0C(l0A_[1], l0BHalf_[2], qs, kBt, 64, kDim, true);
+    Sparse::MmadL0ToL0C(l0A_[1], l0BHalf_[2], qs, kBt, 64, kDim, true);
 
     WaitHForWH(false);
     LoadPipelineHCols(slot, l0BHalf_[3], 4);
     SetFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::MTE1_M>(0);
-    MmadL0ToL0C(l0A_[1], l0BHalf_[3], qs[kBt * 64], kBt, 64, kDim, true);
+    Sparse::MmadL0ToL0C(l0A_[1], l0BHalf_[3], qs[kBt * 64], kBt, 64, kDim, true);
 }
 
 // chunk64 RunCubeAfterWu: W@H by H panel -> VNew halves; D by state-column
@@ -368,17 +390,17 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineAfterWu(uint32_t chunk)
     WaitFlag<HardEvent::M_FIX>(0);
     WaitFlag<HardEvent::M_MTE1>(0);
     WaitFlag<HardEvent::FIX_MTE1>(0);
-    LoadL1ToL0A(l1W_[slot], l0A_[0], kBt, kDim, false);
+    Sparse::LoadL1ToL0A(l1W_[slot], l0A_[0], kBt, kDim, false);
     SetFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::MTE1_M>(0);
-    MmadL0ToL0C(l0A_[0], l0BHalf_[2], l0C0_, kBt, 64, kDim, false);
+    Sparse::MmadL0ToL0C(l0A_[0], l0BHalf_[2], l0C0_, kBt, 64, kDim, false);
     SetFlag<HardEvent::M_MTE1>(0);
     FixpipePipelineVnew(0, kFlagP);
 
     WaitFlag<HardEvent::M_MTE1>(0);
     SetFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::MTE1_M>(0);
-    MmadL0ToL0C(l0A_[0], l0BHalf_[3], l0C0_[kBt * 64], kBt, 64, kDim, false);
+    Sparse::MmadL0ToL0C(l0A_[0], l0BHalf_[3], l0C0_[kBt * 64], kBt, 64, kDim, false);
     SetFlag<HardEvent::M_MTE1>(0);
     FixpipePipelineVnew(64, kFlagP1);
 
@@ -395,51 +417,51 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineAfterWu(uint32_t chunk)
         WaitBothAiv(kFlagV1);
     }
     WaitFlag<HardEvent::M_MTE1>(0);
-    LoadL1ToL0A(dA, l0A_[0], kDim, kBt, true);
-    LoadL1ToL0B(dB, l0BHalf_[0], 64, kBt, true);
+    Sparse::LoadL1ToL0A(dA, l0A_[0], kDim, kBt, true);
+    Sparse::LoadL1ToL0B(dB, l0BHalf_[0], 64, kBt, true);
     SetFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::FIX_M>(3);
-    MmadL0ToL0C(l0A_[0], l0BHalf_[0], l0CD_, kDim, 64, kBt, true);
+    Sparse::MmadL0ToL0C(l0A_[0], l0BHalf_[0], l0CD_, kDim, 64, kBt, true);
     SetFlag<HardEvent::M_MTE1>(0);
     SetFlag<HardEvent::M_FIX>(0);
     WaitFlag<HardEvent::M_FIX>(0);
-    FixpipeHalfFp32UbNz(ubDF_, l0CD_, kDim, 64);
+    Sparse::FixpipeHalfFp32UbNz(ubDF_, l0CD_, kDim, 64);
     SetFlag<HardEvent::FIX_M>(3);
     PublishBothAiv(kFlagD);
 
     // APrime lands behind QExp in bank 1 while D-C2 waits for its operand.
     WaitFlag<HardEvent::MTE2_MTE1>(2U + slot);
-    LoadL1ToL0A(l1Attn_[slot], l0APrime_, kBt, kBt, false);
+    Sparse::LoadL1ToL0A(l1Attn_[slot], l0APrime_, kBt, kBt, false);
     SetFlag<HardEvent::MTE1_MTE2>(2U + slot);
     if (!stateVFirst) {
         WaitBothAiv(kFlagV1);
     }
-    LoadL1ToL0B(dB[kPanelElems], l0BHalf_[1], 64, kBt, true);
+    Sparse::LoadL1ToL0B(dB[kPanelElems], l0BHalf_[1], 64, kBt, true);
     SetFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::FIX_M>(4);
-    MmadL0ToL0C(l0A_[0], l0BHalf_[1], l0CD_[kL0CPanelElems], kDim, 64, kBt, true);
+    Sparse::MmadL0ToL0C(l0A_[0], l0BHalf_[1], l0CD_[kL0CPanelElems], kDim, 64, kBt, true);
     // D-C1 retired, so W@H-C2 has released the second H slot for VNew.
     WaitFlag<HardEvent::M_MTE1>(0);
     WaitFlag<HardEvent::FIX_MTE1>(0);
     WaitFlag<HardEvent::FIX_MTE1>(1);
-    LoadL1ToL0B(l1Vn_, l0BHalf_[3], kDim, kBt, true);
+    Sparse::LoadL1ToL0B(l1Vn_, l0BHalf_[3], kDim, kBt, true);
     SetFlag<HardEvent::M_MTE1>(1);
     SetFlag<HardEvent::M_FIX>(0);
     WaitFlag<HardEvent::M_FIX>(0);
-    FixpipeHalfFp32UbNz(ubDF_[kUbDPanelElems], l0CD_[kL0CPanelElems], kDim, 64);
+    Sparse::FixpipeHalfFp32UbNz(ubDF_[kUbDPanelElems], l0CD_[kL0CPanelElems], kDim, 64);
     SetFlag<HardEvent::FIX_M>(4);
     PublishBothAiv(kFlagD1);
 
     WaitFlag<HardEvent::M_MTE1>(1);
     SetFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::MTE1_M>(0);
-    MmadL0ToL0C(l0APrime_, l0BHalf_[3], qs, kBt, kDim, kBt, false);
+    Sparse::MmadL0ToL0C(l0APrime_, l0BHalf_[3], qs, kBt, kDim, kBt, false);
     SetFlag<HardEvent::M_MTE1>(0);
     SetFlag<HardEvent::M_FIX>(0);
     WaitFlag<HardEvent::M_FIX>(0);
-    FixpipeHalfBf16(ubO_, qs, kBt, kDim, scale_);
+    Sparse::FixpipeHalfBf16(ubO_, qs, kBt, kDim, scale_);
     SetFlag<HardEvent::FIX_M>(PipelineQsReleaseEvent(chunk));
     PublishBothAiv(kFlagO);
 }
@@ -450,9 +472,9 @@ __aicore__ inline void Kernel<kFastInfer>::FixpipePipelineVnew(uint32_t col0, ui
 {
     SetFlag<HardEvent::M_FIX>(0);
     WaitFlag<HardEvent::M_FIX>(0);
-    FixpipeHalfFp32(ubUF_[col0], l0C0_[col0 * kBt], kBt, 64, kDim);
+    Sparse::FixpipeHalfFp32(ubUF_[col0], l0C0_[col0 * kBt], kBt, 64, kDim);
     PublishBothAiv(flag);
-    FixpipeBf16L1(l1Vn_[col0 * kBt], l0C0_[col0 * kBt], kBt, 64);
+    Sparse::FixpipeBf16L1(l1Vn_[col0 * kBt], l0C0_[col0 * kBt], kBt, 64);
     SetFlag<HardEvent::FIX_MTE1>(col0 == 0 ? 0 : 1);
     if (col0 != 0) {
         SetFlag<HardEvent::FIX_M>(0);
@@ -538,9 +560,51 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAic()
 }
 
 template <bool kFastInfer>
+__aicore__ inline void Kernel<kFastInfer>::StorePipelineH(uint32_t chunk)
+{
+    if (outH_ == 0) {
+        return;
+    }
+    if (hTileLive0_ != 0) {
+        WaitFlag<HardEvent::MTE3_V>(1);
+        hTileLive0_ = 0;
+    }
+    if (stateReadLive_ != 0) {
+        WaitFlag<HardEvent::MTE3_V>(6);
+        stateReadLive_ = 0;
+    }
+    Sparse::PanelsToNd(ubHnd_, ubState_);
+    SetFlag<HardEvent::V_MTE3>(5);
+    hFlushChunk_ = chunk;
+}
+
+template <bool kFastInfer>
+__aicore__ inline void Kernel<kFastInfer>::StorePipelineState(int64_t elem)
+{
+    constexpr uint32_t nElem = 64 * 128;
+    WaitFlag<HardEvent::V_MTE3>(1);
+    WaitFlag<HardEvent::V_MTE3>(2);
+    if (nzArmed_ != 0) {
+        WaitFlag<HardEvent::MTE3_V>(3);
+        nzArmed_ = 0;
+    }
+    if (finalFp32_ != 0) {
+        Sparse::PanelsFp32ToNd(ubNdF_, ubStateF_);
+        SetFlag<HardEvent::V_MTE3>(1);
+        WaitFlag<HardEvent::V_MTE3>(1);
+        DataCopy(stateFGm_[elem], ubNdF_, nElem);
+    } else {
+        Sparse::PanelsToNd(ubD_, ubState_);
+        SetFlag<HardEvent::V_MTE3>(1);
+        WaitFlag<HardEvent::V_MTE3>(1);
+        DataCopy(stateGm_[elem], ubD_, nElem);
+    }
+}
+
+template <bool kFastInfer>
 __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
 {
-    GenAuxMatrixVF(ubSh_, ubEye_);
+    Sparse::GenAuxMatrixVF(ubSh_, ubEye_);
     PrimePipeNormalized();
     SetFlag<HardEvent::MTE3_MTE2>(1);
     SetFlag<HardEvent::MTE3_MTE2>(2);
@@ -588,13 +652,13 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
                 ComputePipelineKbg(next);
             }
             if constexpr (!kFastInfer) {
-                StoreH(chunk);
+                StorePipelineH(chunk);
             }
-            LocalTensor<float> egNow = ubGateEg_[chunk % 3U];
+            LocalTensor<float> decayNow = ubGateG_[chunk % 3U];
             CrossCoreWaitFlag<0x4, PIPE_V>(kFlagP);
-            EmitPipelineV(egNow, pipelineUseDiff_, 0);
+            EmitPipelineV(decayNow, 0);
             CrossCoreWaitFlag<0x4, PIPE_V>(kFlagP1);
-            EmitPipelineV(egNow, pipelineUseDiff_, 64);
+            EmitPipelineV(decayNow, 64);
             if (next < nChunk_) {
                 UploadPipelineOperands(next);
             }
@@ -618,7 +682,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
     WaitFlag<HardEvent::MTE3_MTE2>(2);
     if (nChunk_ > 0U) {
         DrainPipelineUbReleases();
-        StoreState(StateElem());
+        StorePipelineState(StateElem());
     }
     if constexpr (!kFastInfer) {
         DrainExport();

@@ -7,6 +7,8 @@
 #ifndef GDN_CHUNK32_SPARSE_PIPELINE_H
 #define GDN_CHUNK32_SPARSE_PIPELINE_H
 
+#include "sparse_vf.h"
+#include "sparse_cube.h"
 #include "sparse_producer.h"
 #include "sparse_consumer.h"
 

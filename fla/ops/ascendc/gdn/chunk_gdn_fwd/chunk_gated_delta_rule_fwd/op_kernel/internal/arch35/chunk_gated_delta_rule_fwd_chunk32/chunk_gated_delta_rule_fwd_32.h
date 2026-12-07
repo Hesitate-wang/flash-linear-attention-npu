@@ -941,7 +941,7 @@ private:
         CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagV);
     }
 
-    __aicore__ inline void EmitPipelineV(LocalTensor<float> eg, bool useDiff, uint32_t col0);
+    __aicore__ inline void EmitPipelineV(LocalTensor<float> decay, uint32_t col0);
 
     __aicore__ inline void StoreOutput(uint32_t chunk)
     {
@@ -1926,6 +1926,10 @@ private:
 
     __aicore__ inline void PreparePipelineProducerK(uint32_t chunk);
 
+    __aicore__ inline void PipelineKkt(uint32_t chunk);
+
+    __aicore__ inline void PipelineQk(uint32_t chunk);
+
     __aicore__ inline void PreparePipelineProducerGate(uint32_t chunk);
 
     __aicore__ inline void PreparePipelineProducerQ(uint32_t chunk);
@@ -1945,6 +1949,10 @@ private:
     __aicore__ inline void DrainPipelineMatrixReleases();
 
     __aicore__ inline void RunPipelineConsumerAic();
+
+    __aicore__ inline void StorePipelineH(uint32_t chunk);
+
+    __aicore__ inline void StorePipelineState(int64_t elem);
 
     __aicore__ inline void RunPipelineConsumerAiv();
 

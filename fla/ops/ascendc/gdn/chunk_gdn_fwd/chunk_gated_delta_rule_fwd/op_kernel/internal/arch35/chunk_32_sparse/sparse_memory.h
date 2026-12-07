@@ -20,6 +20,9 @@ constexpr uint16_t kPipeKFlags[2] = {10, 11};
 constexpr uint16_t kPipeQFlags[2] = {14, 15};
 constexpr uint16_t kPipeTPairDone = 2;
 constexpr uint16_t kPipeAttnPairDone = 4;
+// Consumer mode-4 L1 readiness. Vb is independent of K/Kbg, so it must not
+// share kFlagQk's notification and wait chain.
+constexpr uint16_t kFlagVb = 15;
 // Consumer UB staging releases (MTE3->V), one per buffer as in chunk64
 // U/W/OSB: each is set after that buffer's L1 upload and waited only before
 // the next Vector write of the same buffer. Primed at chain start.
