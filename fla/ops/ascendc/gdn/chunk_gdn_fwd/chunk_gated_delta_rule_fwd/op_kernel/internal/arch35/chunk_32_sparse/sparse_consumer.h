@@ -133,7 +133,7 @@ __aicore__ inline void Kernel<kFastInfer>::ComputePipelineVb(uint32_t chunk)
 }
 
 template <bool kFastInfer>
-__aicore__ inline void Kernel<kFastInfer>::IssuePipelineNormalizedQK(uint32_t chunk)
+__aicore__ inline void Kernel<kFastInfer>::IssuePipelineNormalizedK(uint32_t chunk)
 {
     const uint32_t slot = chunk & 1U;
     WaitFlag<HardEvent::MTE3_MTE2>(1U + slot);
@@ -143,7 +143,17 @@ __aicore__ inline void Kernel<kFastInfer>::IssuePipelineNormalizedQK(uint32_t ch
         JoinPipeNormalized(chunk >> 1U, true);
     }
     DataCopy(cUbKnz_[slot], normKGm_[RecordElem(chunk, kNz32Elems) + rowOffset], params);
+    // K readiness is per chunk parity. Consecutive K loads set different IDs;
+    // Kbg waits only the ID belonging to its own chunk.
     SetFlag<HardEvent::MTE2_V>(slot);
+}
+
+template <bool kFastInfer>
+__aicore__ inline void Kernel<kFastInfer>::IssuePipelineNormalizedQ(uint32_t chunk)
+{
+    const uint32_t slot = chunk & 1U;
+    const int64_t rowOffset = static_cast<int64_t>(sub_) * 16 * 16;
+    const auto params = DataCopyParams(kDim / 16, 16, 17, 1);
     if ((chunk & 1U) == 0U) {
         JoinPipeNormalized(chunk >> 1U, false);
     }
@@ -155,11 +165,33 @@ __aicore__ inline void Kernel<kFastInfer>::IssuePipelineNormalizedQK(uint32_t ch
 }
 
 template <bool kFastInfer>
+__aicore__ inline void Kernel<kFastInfer>::IssuePipelineNormalizedKPair(uint32_t chunk)
+{
+    IssuePipelineNormalizedK(chunk);
+    if (chunk + 1U < nChunk_) {
+        IssuePipelineNormalizedK(chunk + 1U);
+    }
+}
+
+template <bool kFastInfer>
+__aicore__ inline void Kernel<kFastInfer>::IssuePipelineNormalizedQPair(uint32_t chunk)
+{
+    IssuePipelineNormalizedQ(chunk);
+    if (chunk + 1U < nChunk_) {
+        IssuePipelineNormalizedQ(chunk + 1U);
+    }
+}
+
+// Prologue retains the original per-chunk K->Q order. Only the steady-state
+// loop splits K and Q around Vb.
+template <bool kFastInfer>
 __aicore__ inline void Kernel<kFastInfer>::IssuePipelineNormalizedPair(uint32_t chunk)
 {
-    IssuePipelineNormalizedQK(chunk);
+    IssuePipelineNormalizedK(chunk);
+    IssuePipelineNormalizedQ(chunk);
     if (chunk + 1U < nChunk_) {
-        IssuePipelineNormalizedQK(chunk + 1U);
+        IssuePipelineNormalizedK(chunk + 1U);
+        IssuePipelineNormalizedQ(chunk + 1U);
     }
 }
 
@@ -640,16 +672,19 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
             if (next < nChunk_) {
                 PreparePipelineGate(next);
                 if ((next & 1U) == 0U) {
-                    IssuePipelineNormalizedPair(next);
+                    IssuePipelineNormalizedKPair(next);
                 }
+                // Vb does not depend on normalized Q. Q issue follows Vb and
+                // covers K's transfer before Kbg waits its parity-ready flag.
+                ComputePipelineVb(next);
+                if ((next & 1U) == 0U) {
+                    IssuePipelineNormalizedQPair(next);
+                }
+                ComputePipelineKbg(next);
             }
             if (chunk + 2U < nChunk_) {
                 IssuePipelineGate(chunk + 2U);
                 IssuePipelineV(chunk + 2U);
-            }
-            if (next < nChunk_) {
-                ComputePipelineVb(next);
-                ComputePipelineKbg(next);
             }
             if constexpr (!kFastInfer) {
                 StorePipelineH(chunk);

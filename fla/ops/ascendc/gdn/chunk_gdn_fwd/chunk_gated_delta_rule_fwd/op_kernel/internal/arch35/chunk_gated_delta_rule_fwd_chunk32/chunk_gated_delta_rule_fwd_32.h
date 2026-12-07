@@ -639,7 +639,13 @@ private:
 
     __aicore__ inline void ComputePipelineVb(uint32_t chunk);
 
-    __aicore__ inline void IssuePipelineNormalizedQK(uint32_t chunk);
+    __aicore__ inline void IssuePipelineNormalizedK(uint32_t chunk);
+
+    __aicore__ inline void IssuePipelineNormalizedQ(uint32_t chunk);
+
+    __aicore__ inline void IssuePipelineNormalizedKPair(uint32_t chunk);
+
+    __aicore__ inline void IssuePipelineNormalizedQPair(uint32_t chunk);
 
     __aicore__ inline void IssuePipelineNormalizedPair(uint32_t chunk);
 
