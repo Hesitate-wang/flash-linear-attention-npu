@@ -16,9 +16,10 @@
  * load overlaps q@H. The second K tile overlaps the first D mad, and that
  * mad's fixpipe overlaps the second D mad. A@kbg uses the other L0 bank.
  *
- * The adjacent-group Producer/Consumer implementation is split under
- * chunk_32_sparse/ into memory, synchronization, Producer, Consumer and
- * pipeline modules. The legacy path and shared primitives remain here.
+ * The adjacent-group Producer/Consumer implementation follows the chunk64
+ * architecture: shared memory contracts live in gdn_common.h, Vector/Cube
+ * primitives and the pipeline have dedicated arch35 headers. The legacy path
+ * and shared primitives remain here.
  */
 
 #ifndef CHUNK_GATED_DELTA_RULE_FWD_32_H
@@ -26,7 +27,7 @@
 
 #include "chunk_gated_delta_rule_fwd_32_matmul.h"
 #include "chunk_gated_delta_rule_fwd_32_layout.h"
-#include "../chunk_32_sparse/sparse_memory.h"
+#include "../../gdn_common.h"
 #include "../../../../op_host/op_tiling/arch35/chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32_tiling_data.h"
 #include "chunk_gated_delta_rule_fwd_32_vf.h"
 
@@ -411,35 +412,6 @@ private:
         }
     }
 
-    template <pipe_t Pipe>
-    __aicore__ inline void SetMode0(uint16_t id);
-
-    template <pipe_t Pipe>
-    __aicore__ inline void WaitMode0(uint16_t id);
-
-    __aicore__ inline void SetPipeNormalized(uint32_t pair, bool isK);
-
-    __aicore__ inline void SetPipeT(uint32_t pair);
-
-    __aicore__ inline void SetPipeAttn(uint32_t pair);
-
-    __aicore__ inline void WaitPipeNormalizedCredit(uint32_t pair, bool isK);
-
-    __aicore__ inline void WaitPipeTCredit(uint32_t pair);
-
-    __aicore__ inline void WaitPipeAttnCredit(uint32_t pair);
-
-    __aicore__ inline void PrimePipeNormalized();
-
-    __aicore__ inline void JoinPipeNormalized(uint32_t pair, bool isK);
-
-    __aicore__ inline void PrimePipeTA();
-
-    __aicore__ inline void JoinPipeT(uint32_t pair);
-
-    template <pipe_t Pipe>
-    __aicore__ inline void JoinPipeAttn(uint32_t pair);
-
     // BF16 initial is widened once. FP32 initial is copied into the recurrence
     // and rounded once into the cube image. Issue and conversion are split so the
     // pipeline Consumer can hide the GM read, as chunk64 LoadInitialState does.
@@ -643,19 +615,11 @@ private:
 
     __aicore__ inline void IssuePipelineNormalizedQ(uint32_t chunk);
 
-    __aicore__ inline void IssuePipelineNormalizedKPair(uint32_t chunk);
-
-    __aicore__ inline void IssuePipelineNormalizedQPair(uint32_t chunk);
-
     __aicore__ inline void IssuePipelineNormalizedPair(uint32_t chunk);
 
     __aicore__ inline void ComputePipelineKbg(uint32_t chunk);
 
     __aicore__ inline void UploadPipelineOperands(uint32_t chunk);
-
-    __aicore__ inline void PrimePipelineUbReleases();
-
-    __aicore__ inline void DrainPipelineUbReleases();
 
     __aicore__ inline bool KeyOwner() const
     {
@@ -1248,17 +1212,9 @@ private:
         }
     }
 
-    __aicore__ inline LocalTensor<float> PipelineQsAccumulator(uint32_t chunk);
-
-    __aicore__ inline int32_t PipelineQsReleaseEvent(uint32_t chunk) const;
-
     __aicore__ inline void LoadPipelineHCols(uint32_t slot, LocalTensor<bfloat16_t> dst, uint32_t colFrac);
 
     __aicore__ inline bool PipelineStateVFirst() const;
-
-    __aicore__ inline void WaitBothAiv(uint16_t flag);
-
-    __aicore__ inline void PublishBothAiv(uint16_t flag);
 
     __aicore__ inline void RunPipelinePrepare(uint32_t chunk);
 
@@ -1922,13 +1878,7 @@ private:
 
     __aicore__ inline void CompletePipelineNormalized(uint32_t first);
 
-    __aicore__ inline uint32_t PipelinePairSlot(uint32_t chunk) const;
-
-    __aicore__ inline uint32_t PipelineGateSlot(uint32_t chunk) const;
-
     __aicore__ inline void LoadPipelineProducerInputs(uint32_t chunk);
-
-    __aicore__ inline void DrainPipelineProducerExport();
 
     __aicore__ inline void PreparePipelineProducerK(uint32_t chunk);
 
@@ -1939,8 +1889,6 @@ private:
     __aicore__ inline void PreparePipelineProducerGate(uint32_t chunk);
 
     __aicore__ inline void PreparePipelineProducerQ(uint32_t chunk);
-
-    __aicore__ inline void PreparePipelineProducerInputs(uint32_t chunk);
 
     __aicore__ inline void BuildPipelineProducerInverse(uint32_t chunk);
 
@@ -2068,6 +2016,6 @@ private:
 
 }  // namespace GdnFwd32
 
-#include "../chunk_32_sparse/sparse_pipeline.h"
+#include "../chunk_gated_delta_rule_fwd_chunk_32_pipeline.h"
 
 #endif

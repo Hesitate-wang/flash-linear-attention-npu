@@ -2,16 +2,14 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  *
- * Cube and Fixpipe primitives owned by the chunk32 sparse pipeline. The
- * organization follows chunk64 sparse_cube.h; synchronization stays with the
- * Producer/Consumer orchestration. The legacy chunk32 matmul header is not
- * included or modified by this path.
+ * Cube and Fixpipe primitives owned by the chunk32 Producer/Consumer path.
+ * Synchronization stays with the pipeline orchestration; the legacy chunk32
+ * matmul header is not included or modified by this path.
  */
+#ifndef CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32_CUBE_H
+#define CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32_CUBE_H
 
-#ifndef GDN_CHUNK32_SPARSE_CUBE_H
-#define GDN_CHUNK32_SPARSE_CUBE_H
-
-#include "../chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32_common.h"
+#include "../gdn_common.h"
 
 namespace GdnFwd32::Sparse {
 
@@ -158,19 +156,9 @@ __aicore__ inline void CopyNdToL1(LocalTensor<bfloat16_t> l1, LocalTensor<bfloat
     const uint32_t nFrac = cols / 16;
     const uint16_t srcGap = static_cast<uint16_t>(nFrac - 1);
     for (uint32_t fc = 0; fc < nFrac; ++fc) {
-        DataCopy(l1[fc * 16 * rows], nd[fc * 16],
-                 DataCopyParams(static_cast<uint16_t>(rows), 1, srcGap, 0));
+        DataCopy(l1[fc * 16 * rows], nd[fc * 16], DataCopyParams(static_cast<uint16_t>(rows), 1, srcGap, 0));
     }
 }
-
-
-// Tight NZ in UB -> one contiguous UB->L1 burst. Padded stores are compacted first.
-__aicore__ inline void CopyNzToL1(LocalTensor<bfloat16_t> l1, LocalTensor<bfloat16_t> nz, uint32_t rows, uint32_t cols)
-{
-    const uint32_t bytes = rows * cols * sizeof(bfloat16_t);
-    DataCopy(l1, nz, DataCopyParams(1, static_cast<uint16_t>(bytes / 32), 0, 0));
-}
-
 
 // L0C is fp32 NZ. ROW_MAJOR Fixpipe writes row-major ND into the selected AIV UB.
 __aicore__ inline void FixpipeFp32Ub(LocalTensor<float> ub, LocalTensor<float> l0C, int m, int n, uint8_t subBlk = 0)
@@ -190,7 +178,6 @@ __aicore__ inline void FixpipeFp32Ub(LocalTensor<float> ub, LocalTensor<float> l
     AscendC::Fixpipe<float, float, kFixUbNz2Nd>(ub, l0C, p);
 }
 
-
 // L0C fp32 -> UB bf16 NZ. One column panel is [m, 16] contiguous, same image
 // Panels are contiguous, so the state saxpy stays elementwise.
 __aicore__ inline void FixpipeBf16UbNz(LocalTensor<bfloat16_t> ub, LocalTensor<float> l0C, int m, int n,
@@ -209,8 +196,8 @@ __aicore__ inline void FixpipeBf16UbNz(LocalTensor<bfloat16_t> ub, LocalTensor<f
 }
 
 // srcM is the L0C tile height when only m of its rows are sent (0 means m).
-__aicore__ inline void FixpipeFp32UbNz(LocalTensor<float> ub, LocalTensor<float> l0C, int m, int n,
-                                       uint8_t subBlk = 0, int srcM = 0)
+__aicore__ inline void FixpipeFp32UbNz(LocalTensor<float> ub, LocalTensor<float> l0C, int m, int n, uint8_t subBlk = 0,
+                                       int srcM = 0)
 {
     AscendC::FixpipeParamsArch3510<AscendC::CO2Layout::NZ> p;
     p.nSize = static_cast<uint16_t>(n);
@@ -228,10 +215,19 @@ __aicore__ inline void FixpipeFp32UbNz(LocalTensor<float> ub, LocalTensor<float>
 // rows 0..m/2-1 and AIV1 rows m/2..m-1, each as an (m/2)-row NZ UB tile.
 __aicore__ inline void FixpipeHalfFp32UbNz(LocalTensor<float> ub, LocalTensor<float> l0C, int m, int n)
 {
-    FixpipeFp32UbNz(ub, l0C, m / 2, n, 0, m);
-    FixpipeFp32UbNz(ub, l0C[(m / 2) * 16], m / 2, n, 1, m);
+    AscendC::FixpipeParamsArch3510<AscendC::CO2Layout::NZ> p;
+    p.nSize = static_cast<uint16_t>(n);
+    p.mSize = static_cast<uint16_t>(m / 2);
+    p.srcStride = static_cast<uint16_t>(m);
+    p.dstStride = static_cast<uint32_t>(m / 2) * 16;
+    p.quantPre = QuantMode_t::NoQuant;
+    p.dualDstCtl = 0;
+    p.subBlockId = false;
+    p.isChannelSplit = false;
+    AscendC::Fixpipe<float, float, kFixUbNz>(ub, l0C, p);
+    p.subBlockId = true;
+    AscendC::Fixpipe<float, float, kFixUbNz>(ub, l0C[(m / 2) * 16], p);
 }
-
 
 constexpr AscendC::FixpipeConfig kFixNzL1 = {AscendC::CO2Layout::NZ, false};
 
@@ -248,7 +244,6 @@ __aicore__ inline void FixpipeBf16L1(LocalTensor<bfloat16_t> l1, LocalTensor<flo
     p.unitFlag = 0;
     AscendC::Fixpipe<bfloat16_t, float, kFixNzL1>(l1, l0C, p);
 }
-
 
 // [m, n] L0C, m is a multiple of 32. Each call writes m/2 rows to one AIV.
 // dualDstCtl 0b01 would split M in one instruction, but it rejects F322BF16
@@ -286,7 +281,7 @@ __aicore__ inline void FixpipeHalfBf16(LocalTensor<bfloat16_t> ub, LocalTensor<f
 }
 
 __aicore__ inline void FixpipeHalfFp32(LocalTensor<float> ub, LocalTensor<float> l0C, int m, int n,
-                                      uint32_t dstStride = 0)
+                                       uint32_t dstStride = 0)
 {
     FixpipeParamsArch3510<CO2Layout::ROW_MAJOR> p;
     p.nSize = static_cast<uint16_t>(n);
@@ -305,6 +300,6 @@ __aicore__ inline void FixpipeHalfFp32(LocalTensor<float> ub, LocalTensor<float>
     Fixpipe<float, float, kFixUbNz2Nd>(ub, l0C[16 * 16], p);
 }
 
-}  // namespace GdnFwd32::Sparse
+} // namespace GdnFwd32::Sparse
 
-#endif  // GDN_CHUNK32_SPARSE_CUBE_H
+#endif // CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32_CUBE_H

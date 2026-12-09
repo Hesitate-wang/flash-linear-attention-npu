@@ -1,13 +1,14 @@
 /**
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
+ *
+ * Chunk32 pipeline generation IDs, memory maps and lifetime assertions.
+ * Vector/Cube math and Producer/Consumer schedules stay in arch35.
  */
+#ifndef CHUNK_GATED_DELTA_RULE_FWD_GDN_COMMON_H
+#define CHUNK_GATED_DELTA_RULE_FWD_GDN_COMMON_H
 
-// Chunk32 sparse Producer/Consumer absolute memory maps and generation IDs.
-#ifndef GDN_CHUNK32_SPARSE_MEMORY_H
-#define GDN_CHUNK32_SPARSE_MEMORY_H
-
-#include "../chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32_layout.h"
+#include "arch35/chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32_layout.h"
 
 namespace GdnFwd32 {
 using namespace AscendC;
@@ -29,7 +30,6 @@ constexpr uint16_t kFlagVb = 15;
 constexpr int32_t kPipeVbRelease = 3;
 constexpr int32_t kPipeKbgRelease = 4;
 constexpr int32_t kPipeQexpRelease = 5;
-
 
 // Pipeline Producer: chunk64 role/lifetime architecture with chunk32 tiles.
 // Raw and normalized K/Q are pair-double-buffered. L/X alias normalized K/Q;
@@ -84,6 +84,6 @@ constexpr uint32_t kL0APrimeOffset = kBt * kDim;
 constexpr uint32_t kPipelineFixEventCount = 6;
 static_assert(kL0CQs1Bytes + kBt * kDim * sizeof(float) <= 256 * 1024);
 
-}  // namespace GdnFwd32
+} // namespace GdnFwd32
 
-#endif  // GDN_CHUNK32_SPARSE_MEMORY_H
+#endif // CHUNK_GATED_DELTA_RULE_FWD_GDN_COMMON_H

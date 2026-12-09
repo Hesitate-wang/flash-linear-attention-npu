@@ -192,3 +192,11 @@ The development host is macOS without `ccec`, `ascendc++`, an Ascend toolkit or 
 | Device accuracy, determinism, MSS and performance | Not run for this refactor because the freshly built package could not be installed in the active environment |
 
 This is a code-organization change only. The successful device results from earlier sections are not represented as post-refactor regression evidence; a fresh install and the established `--repeat 1` lightweight matrix remain required before device validation can be claimed.
+
+## 2026-12-09 chunk32 file-organization consolidation
+
+- Reference: the final `gdn_fwd_chunk_64_dev` layout with `gdn_common.h` plus chunk-specific `pipeline`, `cube` and `vector` headers.
+- `chunk_32_sparse/sparse_memory.h` moved to `op_kernel/internal/gdn_common.h`; sparse Cube/Vector primitives moved to `arch35/chunk_gated_delta_rule_fwd_chunk_32_{cube,vector}.h`; synchronization, Producer, Consumer and role dispatch were consolidated into `arch35/chunk_gated_delta_rule_fwd_chunk_32_pipeline.h`. The `chunk_32_sparse` directory is removed.
+- The `Kernel` public interface, legacy grid-stride route, object member layout, public entry, host tiling and chunk64 implementation are unchanged. Following the reference pipeline, 25 short Producer/Consumer/synchronization wrappers were inlined and their declarations removed, leaving 39 of the original 64 member definitions. Short Vector load/cast forwarders were expanded at their call sites; the shared half-row FP32 NZ Fixpipe helper now owns its two parameterizations directly.
+- Source audit passed: the 39 remaining pipeline members occur once in their original order, no removed wrapper declaration or call remains, all non-removed legacy tokens and the common memory contracts are unchanged, and every direct quoted include resolves. The inlined operations retain their original event IDs, pipes, conditions and local operation order.
+- The new common/pipeline/Cube/Vector headers pass the repository `.clang-format` check; `git diff --check` and trailing-whitespace checks pass. An Ascend 950 build and device accuracy/performance regression were not run in the macOS development environment; earlier device results are not post-consolidation regression evidence.
