@@ -504,8 +504,8 @@ __aicore__ inline void Kernel<kFastInfer>::IssuePipelineNormalizedQ(uint32_t chu
     SetFlag<HardEvent::MTE2_V>(4U + slot);
 }
 
-// Prologue retains the original per-chunk K->Q order. Only the steady-state
-// loop splits K and Q around Vb.
+// Prologue retains the original per-chunk K->Q order. In the steady-state loop,
+// the K pair straddles gate preprocessing, and the Q pair follows VNewG emission.
 template <bool kFastInfer>
 __aicore__ inline void Kernel<kFastInfer>::IssuePipelineNormalizedPair(uint32_t chunk)
 {
@@ -1001,27 +1001,15 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
         const uint32_t next = chunk + 1U;
         if (valid) {
             if (next < nChunk_) {
-                PreparePipelineGate(next);
                 if ((next & 1U) == 0U) {
                     IssuePipelineNormalizedK(next);
-                    if (next + 1U < nChunk_) {
-                        IssuePipelineNormalizedK(next + 1U);
-                    }
                 }
-                // Vb does not depend on normalized Q. Q issue follows Vb and
-                // covers K's transfer before Kbg waits its parity-ready flag.
+                PreparePipelineGate(next);
+                if ((next & 1U) == 0U && next + 1U < nChunk_) {
+                    IssuePipelineNormalizedK(next + 1U);
+                }
                 ComputePipelineVb(next);
-                if ((next & 1U) == 0U) {
-                    IssuePipelineNormalizedQ(next);
-                    if (next + 1U < nChunk_) {
-                        IssuePipelineNormalizedQ(next + 1U);
-                    }
-                }
                 ComputePipelineKbg(next);
-            }
-            if (chunk + 2U < nChunk_) {
-                IssuePipelineGate(chunk + 2U);
-                IssuePipelineV(chunk + 2U);
             }
             if constexpr (!kFastInfer) {
                 StorePipelineH(chunk);
@@ -1031,6 +1019,16 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
             EmitPipelineV(decayNow, 0);
             CrossCoreWaitFlag<0x4, PIPE_V>(kFlagP1);
             EmitPipelineV(decayNow, 64);
+            if (next < nChunk_ && (next & 1U) == 0U) {
+                IssuePipelineNormalizedQ(next);
+                if (next + 1U < nChunk_) {
+                    IssuePipelineNormalizedQ(next + 1U);
+                }
+            }
+            if (chunk + 2U < nChunk_) {
+                IssuePipelineGate(chunk + 2U);
+                IssuePipelineV(chunk + 2U);
+            }
             if (next < nChunk_) {
                 UploadPipelineOperands(next);
             }

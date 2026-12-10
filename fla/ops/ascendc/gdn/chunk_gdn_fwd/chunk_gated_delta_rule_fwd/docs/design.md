@@ -198,13 +198,15 @@ Consumer AIV, identical on both lanes except for the 16-row half:
             compute/upload QExp(0) -> kFlagQ, convert the initial state,
             upload H -> kFlagH0/kFlagH, prepare decay(0)
   for i=0..maxChunks-1:
-    preprocess gate(i+1)
-    preload normalized Q/K(i+1)
-    issue gate(i+2) and V(i+2)
+    when i+1 starts a pair: preload normalized K(i+1)
+    preprocess gate/beta(i+1)
+    when the pair has an odd lane: preload normalized K(i+2)
     compute Vb(i+1) and Kbg(i+1)
     wait P0 -> VNew-decay columns 0..63 -> publish V half 0
     wait P1 -> VNew-decay columns 64..127 -> publish V half 1
-    upload Vb/Kbg and compute/upload QExp(i+1)
+    when i+1 starts a pair: preload normalized Q(i+1), Q(i+2)
+    issue gate(i+2) and V(i+2)
+    upload Vb/K/Kbg and compute/upload QExp(i+1)
     wait D0 -> StateAdd columns 0..63 -> upload S half 0 and prepare decay(i+1)
     wait D1 -> StateAdd columns 64..127 -> upload S half 1
     wait O -> UB2GM O(i), with no store acknowledgement
