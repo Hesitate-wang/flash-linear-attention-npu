@@ -557,7 +557,7 @@ __aicore__ inline void Kernel<kFastInfer>::UploadPipelineOperands(uint32_t chunk
     SetFlag<HardEvent::MTE3_MTE2>(1U + slot);
     Sparse::CopyHalfNz32(l1Kbg_[slot], ubKbg_, row0);
     SetFlag<HardEvent::MTE3_V>(kPipeKbgRelease);
-    CrossCoreSetFlag<0x4, PIPE_MTE3>(static_cast<uint16_t>(kFlagQk + sub_ * kAiv1));
+    CrossCoreSetFlag<0x2, PIPE_MTE3>(kPipeKbgPairDone);
 
     WaitFlag<HardEvent::MTE2_V>(4U + slot);
     WaitFlag<HardEvent::MTE3_V>(kPipeQexpRelease);
@@ -658,18 +658,13 @@ __aicore__ inline bool Kernel<kFastInfer>::PipelineStateVFirst() const
     }
 }
 
-// chunk64 RunCubePrepare. M_MTE1(0) is the single cross-GEMM L0 token: the
-// chunk-head wait retires the previous O GEMM, so every L0A/L0B slot is free.
-// T@Kbg runs first so the W Fixpipe overlaps T@Vb; U stays in L0C for W@H.
-// The W L1->L0A reload is deferred to RunPipelineAfterWu, so QS loads never
-// queue behind the W Fixpipe on MTE1.
+// T@Kbg/T@Vb and QS-C1 use L0 resources disjoint from the previous O.
+// Its M_MTE1 token is consumed only at the first B3 reuse in RunPipelineQs.
 template <bool kFastInfer>
 __aicore__ inline void Kernel<kFastInfer>::RunPipelinePrepare(uint32_t chunk)
 {
     const uint32_t slot = chunk & 1U;
-    CrossCoreWaitFlag<0x4, PIPE_MTE1>(kFlagQk);
-    CrossCoreWaitFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(kFlagQk + kAiv1));
-    WaitFlag<HardEvent::M_MTE1>(0);
+    CrossCoreWaitFlag<0x2, PIPE_MTE1>(kPipeKbgPairDone);
     WaitFlag<HardEvent::MTE2_MTE1>(slot);
     Sparse::LoadL1ToL0A(l1A_[slot], l0A_[0], kBt, kBt, false);
     // T's only L1 read is retired; the pair+1 GM->L1 copy may reuse the slot.
@@ -695,7 +690,6 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelinePrepare(uint32_t chunk)
     Sparse::MmadL0ToL0C(l0A_[0], l0BHalf_[1], l0C0_, kBt, kDim, kBt, true);
     // T@Vb keeps bank 0 and l0C0 live until W@H accumulates onto U. Its
     // completion is consumed in RunPipelineAfterWu, so QS issues under it.
-    SetFlag<HardEvent::M_MTE1>(0);
     SetFlag<HardEvent::M_FIX>(0);
 }
 
@@ -737,6 +731,9 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineQs(uint32_t chunk)
         CrossCoreWaitFlag<0x4, PIPE_MTE1>(kFlagH);
         CrossCoreWaitFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(kFlagH + kAiv1));
     }
+    // Previous O used B3 for VNew. Prepare and QS-C1 used disjoint L0
+    // resources, so only now wait for it before loading the next H panel.
+    WaitFlag<HardEvent::M_MTE1>(0);
     LoadPipelineHCols(slot, l0BHalf_[3], 4);
     SetFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::MTE1_M>(0);
@@ -752,18 +749,19 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineAfterWu(uint32_t chunk)
     LocalTensor<float> qs = l0CQs_[chunk & 1U];
     const bool stateVFirst = PipelineStateVFirst();
     WaitFlag<HardEvent::M_FIX>(0);
+    // Publish T@Vb only after previous-O M_MTE1(0) was consumed at B3 in QS.
+    // This token releases T's A0 before W overwrites it below.
+    SetFlag<HardEvent::M_MTE1>(0);
     WaitFlag<HardEvent::M_MTE1>(0);
     WaitFlag<HardEvent::FIX_MTE1>(0);
     Sparse::LoadL1ToL0A(l1W_[slot], l0A_[0], kBt, kDim, false);
     SetFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::MTE1_M>(0);
     Sparse::MmadL0ToL0C(l0A_[0], l0BHalf_[2], l0C0_, kBt, 64, kDim, false);
-    SetFlag<HardEvent::M_MTE1>(0);
     FixpipePipelineVnew(0, kFlagP);
 
-    WaitFlag<HardEvent::M_MTE1>(0);
-    SetFlag<HardEvent::MTE1_M>(0);
-    WaitFlag<HardEvent::MTE1_M>(0);
+    // C1/C2 share A0 and disjoint halves of C0. C1's Fixpipe has retired its
+    // Mmad, so C2 needs no extra M_MTE1/MTE1_M round trip before issue.
     Sparse::MmadL0ToL0C(l0A_[0], l0BHalf_[3], l0C0_[kBt * 64], kBt, 64, kDim, false);
     SetFlag<HardEvent::M_MTE1>(0);
     FixpipePipelineVnew(64, kFlagP1);
@@ -810,9 +808,9 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineAfterWu(uint32_t chunk)
     WaitFlag<HardEvent::MTE1_M>(0);
     WaitFlag<HardEvent::FIX_M>(4);
     Sparse::MmadL0ToL0C(l0A_[0], l0BHalf_[1], l0CD_[kL0CPanelElems], kDim, 64, kBt, true);
-    // D-C1 retired, so W@H-C2 has released the second H slot for VNew.
+    // W@H-C2 has released B3 for VNew. D-C2 may remain in flight and uses
+    // different operands, so it need not delay the VNew load.
     WaitFlag<HardEvent::M_MTE1>(0);
-    WaitFlag<HardEvent::FIX_MTE1>(0);
     WaitFlag<HardEvent::FIX_MTE1>(1);
     Sparse::LoadL1ToL0B(l1Vn_, l0BHalf_[3], kDim, kBt, true);
     SetFlag<HardEvent::M_MTE1>(1);
@@ -846,8 +844,10 @@ __aicore__ inline void Kernel<kFastInfer>::FixpipePipelineVnew(uint32_t col0, ui
     CrossCoreSetFlag<0x4, PIPE_FIX>(flag);
     CrossCoreSetFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(flag + kAiv1));
     Sparse::FixpipeBf16L1(l1Vn_[col0 * kBt], l0C0_[col0 * kBt], kBt, 64);
-    SetFlag<HardEvent::FIX_MTE1>(col0 == 0 ? 0 : 1);
+    // C2's event also covers C1 on the ordered FIX pipe. C0 uses event 1 so
+    // the independent W-ready event 0 is not overwritten by VNew.
     if (col0 != 0) {
+        SetFlag<HardEvent::FIX_MTE1>(1);
         SetFlag<HardEvent::FIX_M>(0);
     }
 }

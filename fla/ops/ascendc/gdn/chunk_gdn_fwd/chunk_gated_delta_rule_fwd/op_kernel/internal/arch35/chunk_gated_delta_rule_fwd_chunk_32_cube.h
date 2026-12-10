@@ -24,19 +24,11 @@ __aicore__ inline void LoadL1ToL0A(LocalTensor<bfloat16_t> l1A, LocalTensor<bflo
     loadA.mStartPosition = 0;
     loadA.kStartPosition = 0;
     loadA.sid = 0;
-    if (transposeA) {
-        loadA.mStep = aKFracs;
-        loadA.kStep = mFracs;
-        loadA.srcStride = aKFracs;
-        loadA.dstStride = mFracs;
-        loadA.ifTranspose = true;
-    } else {
-        loadA.mStep = mFracs;
-        loadA.kStep = aKFracs;
-        loadA.srcStride = mFracs;
-        loadA.dstStride = mFracs;
-        loadA.ifTranspose = false;
-    }
+    loadA.mStep = transposeA ? aKFracs : mFracs;
+    loadA.kStep = mFracs;
+    loadA.srcStride = loadA.mStep;
+    loadA.dstStride = mFracs;
+    loadA.ifTranspose = transposeA;
     AscendC::LoadData(l0A, l1A, loadA);
 }
 
@@ -45,48 +37,6 @@ __aicore__ inline void LoadL1ToL0B(LocalTensor<bfloat16_t> l1B, LocalTensor<bflo
                                    bool transposeB)
 {
     constexpr uint32_t c0 = 16;
-    const uint16_t bMFracs = transposeB ? static_cast<uint16_t>(k / 16) : static_cast<uint16_t>(n / 16);
-    const uint16_t bKFracs = transposeB ? static_cast<uint16_t>(n / c0) : static_cast<uint16_t>(k / c0);
-    const uint16_t bDst = transposeB ? static_cast<uint16_t>(n / 16) : bMFracs;
-    AscendC::LoadData2DParamsV2 loadB;
-    loadB.mStartPosition = 0;
-    loadB.kStartPosition = 0;
-    loadB.mStep = bMFracs;
-    loadB.kStep = bKFracs;
-    loadB.srcStride = bMFracs;
-    loadB.dstStride = bDst;
-    loadB.ifTranspose = transposeB;
-    loadB.sid = 0;
-    AscendC::LoadData(l0B, l1B, loadB);
-}
-
-// Both sides, A first. No flags: the caller sets MTE1_M, and D waits it later.
-__aicore__ inline void LoadL1ToL0AB(LocalTensor<bfloat16_t> l1A, LocalTensor<bfloat16_t> l1B,
-                                    LocalTensor<bfloat16_t> l0A, LocalTensor<bfloat16_t> l0B, int32_t m, int32_t n,
-                                    int32_t k, bool transposeA, bool transposeB)
-{
-    constexpr uint32_t c0 = 16;
-    const uint16_t mFracs = static_cast<uint16_t>(m / 16);
-    const uint16_t aKFracs = static_cast<uint16_t>(k / c0);
-    AscendC::LoadData2DParamsV2 loadA;
-    loadA.mStartPosition = 0;
-    loadA.kStartPosition = 0;
-    loadA.sid = 0;
-    if (transposeA) {
-        loadA.mStep = aKFracs;
-        loadA.kStep = mFracs;
-        loadA.srcStride = aKFracs;
-        loadA.dstStride = mFracs;
-        loadA.ifTranspose = true;
-    } else {
-        loadA.mStep = mFracs;
-        loadA.kStep = aKFracs;
-        loadA.srcStride = mFracs;
-        loadA.dstStride = mFracs;
-        loadA.ifTranspose = false;
-    }
-    AscendC::LoadData(l0A, l1A, loadA);
-
     const uint16_t bMFracs = transposeB ? static_cast<uint16_t>(k / 16) : static_cast<uint16_t>(n / 16);
     const uint16_t bKFracs = transposeB ? static_cast<uint16_t>(n / c0) : static_cast<uint16_t>(k / c0);
     const uint16_t bDst = transposeB ? static_cast<uint16_t>(n / 16) : bMFracs;

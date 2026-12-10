@@ -151,7 +151,7 @@ Consumer group-local mode-4 readiness follows chunk64 `AicWaitBoth`/`AicPublishT
 
 | Flag | Producer of the event | Consumer wait point (chunk64 equivalent) |
 | --- | --- | --- |
-| `kFlagQk` | AIV after Vb, K and Kbg L1 uploads | AIC before the T load and `T@Kbg` (`kConsW`; Vb precedes Kbg on MTE3, so this also covers `kConsU`) |
+| `kPipeKbgPairDone` | Both AIVs set mode-2 ID 8 after K/Kbg L1 upload | AIC waits once on MTE1 before the T load and `T@Kbg`; the wait completes only after both AIVs report (`kConsW`; Vb precedes Kbg on MTE3, so this also covers `kConsU`) |
 | `kFlagQ` | AIV after QExp L1 upload | AIC before QS-C1 (`kConsQExp`) |
 | `kFlagH0` / `kFlagH` | AIV after each StateAdd panel's H upload | AIC before QS-C1 / QS-C2 (`kConsS` / `kConsS1`) |
 | `kFlagP` / `kFlagP1` | AIC after each W@H VNew FP32 Fixpipe | AIV before the matching VNewG panel (`kConsP` / `kConsP1`) |
@@ -234,11 +234,13 @@ Consumer AIC (chunk64 RunCubePrepare -> RunCubeQs -> RunCubeAfterWu):
   for c=0..maxChunks-1:
     at even c: join T/APrime(pair(c)) and issue valid even/odd GM-to-L1 loads
     for a valid c:
-      Prepare: wait kFlagQk; chunk-head M_MTE1(0) retires the previous O GEMM;
-               load T once, release its L1 slot; T@Kbg -> W Fixpipe to L1
-               (FIX_MTE1 0); T@Vb -> U in L0C, completion left in flight
+      Prepare: wait mode-2 K/Kbg readiness; load T once and release its L1 slot;
+               T@Kbg -> W Fixpipe to L1 (FIX_MTE1 0); T@Vb -> U in L0C,
+               completion left in flight. No previous-O wait is needed here:
+               A0/B0/B1/C0/C1 are disjoint from previous APrime/VNew/QS.
       QS:      wait kFlagQ and H-C1; QExp@H-C1 into QS accumulator(c&1);
-               wait H-C2; QExp@H-C2 (issued under T@Vb)
+               wait H-C2 and only then consume previous-O M_MTE1(0) before
+               reusing B3 for the second H panel; QExp@H-C2 under T@Vb
       AfterWu: retire T@Vb, wait W in L1, load W; W@H-C1 -> VNew half 0
                (kFlagP); W@H-C2 -> VNew half 1 (kFlagP1)
                wait VNewG-C1 ([V,K]: both halves); load the full 128-row D
@@ -260,6 +262,12 @@ its result regions remain disjoint.
 
 L0A bank 0 holds T, then corrected W, then the full 128x32 transposed D operand
 (K for `[K,V]`, VNewG for `[V,K]`) at ordered points. Bank 1 holds QExp in its
+first 8192 bytes and APrime at the following 8192-byte offset, so next-chunk
+QExp cannot overwrite previous APrime. M_MTE1(0) ownership is explicit:
+previous O -> QS B3, T@Vb -> W/A0, W@H-C2 -> D/A0, D-C1 -> VNew/B3, and O ->
+next-chunk B3. W@H-C1/C2 use disjoint C0 halves and share the C2 completion
+token; no C1 M_MTE1 round trip remains. VNew sets only C2 FIX_MTE1(1), whose
+ordered FIX completion also covers C1, while W keeps the independent event 0.
 first 8 KiB and APrime at byte offset 8 KiB. L0B has four 16 KiB slots: Kbg/Vb
 use slots 0/1 and are reused by the D-C1/D-C2 B panels, QS and W@H retain H in
 slots 2/3, and O's VNew reuses slot 3 after D-C1 retires (W@H-C2 is earlier in
