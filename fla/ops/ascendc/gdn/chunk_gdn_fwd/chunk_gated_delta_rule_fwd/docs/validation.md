@@ -205,3 +205,8 @@ This is a code-organization change only. The successful device results from earl
 
 - The Consumer AIV steady loop now issues normalized K(i+1) before gate/beta preprocessing, normalized K(i+2) afterward, then computes Vb/Kbg(i+1), emits both VNewG halves of chunk i, preloads the normalized Q pair, prefetches gate/V(i+2), uploads the next operands, applies D and stores O. K/Q pair operations remain guarded by pair ownership and odd-tail bounds.
 - Prologue, AIC scheduling, event IDs, buffer maps and drain order are unchanged. Source order assertions and `git diff --check` pass; device correctness and performance remain pending.
+
+## 2026-12-10 Consumer decay alignment
+
+- `PreparePipelineDecay()` no longer calls legacy `DecayOf()`. A chunk32-local `GateRatioSafe()` now reduces min/max over the valid prefix rows and rejects both absolute overflow and a range span above 80; lastEnergy is read at `rows-1`, matching the chunk64 contract. The zero-padded tail preserves the previous full-slot decay value.
+- The necessary `V_S` synchronization remains. This change is not claimed to lower Scalar time: the range check itself reads two scalar results and lastEnergy adds another scalar read. Formatting, source assertions and `git diff --check` pass; Ascend 950 correctness and a paired PipeUtilization profile are pending.

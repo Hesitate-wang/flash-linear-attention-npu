@@ -352,7 +352,11 @@ template <bool kFastInfer>
 __aicore__ inline void Kernel<kFastInfer>::PreparePipelineDecay(uint32_t chunk)
 {
     const uint32_t slot = chunk % 3U;
-    pipelineDecay_ = DecayOf(ubGateEg_[slot], pipelineUseDiff_);
+    const uint32_t rows = ChunkRows(chunk);
+    // chunk64 GateRatioSafe + lastEnergy: choose the safe reciprocal path from
+    // the valid cumsum range, then read this chunk's actual last energy.
+    pipelineUseDiff_ = !Sparse::GateRatioSafe(ubGateEg_[slot][kEgPrefix], ubScratch_, rows);
+    pipelineDecay_ = ubGateEg_[slot].GetValue(rows - 1U);
     // The raw gate is dead after cumsum. Reuse it for the 32 decay factors;
     // chunk+3 reloads this slot only after both current VNew panels consumed it.
     if (pipelineUseDiff_) {

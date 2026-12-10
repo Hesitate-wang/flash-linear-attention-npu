@@ -742,6 +742,30 @@ __aicore__ inline void Solve32VF(__ubuf__ float *lBase, __ubuf__ float *xAddr, _
 #undef GDN32_SOLVE32_XT
 #undef GDN32_SOLVE32_LOC
 
+// Match chunk64 GateRatioSafe: inspect only valid cumsum rows and reject both
+// absolute overflow and an excessive max/min span before using reciprocals.
+__aicore__ inline bool GateRatioSafe(LocalTensor<float> prefix, LocalTensor<float> &scratch, uint32_t rows)
+{
+    __ubuf__ float *prefixAddr = reinterpret_cast<__ubuf__ float *>(prefix.GetPhyAddr());
+    __ubuf__ float *scratchAddr = reinterpret_cast<__ubuf__ float *>(scratch.GetPhyAddr());
+    __VEC_SCOPE__
+    {
+        MaskReg mask = UpdateMask<float>(rows);
+        MaskReg scalar = CreateMask<float, MaskPattern::VL1>();
+        RegTensor<float> values, lo, hi;
+        LoadAlign(values, prefixAddr);
+        Reduce<Reg::ReduceType::MIN>(lo, values, mask);
+        Reduce<Reg::ReduceType::MAX>(hi, values, mask);
+        StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(scratchAddr, lo, scalar);
+        StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(scratchAddr + 1, hi, scalar);
+    }
+    SetFlag<HardEvent::V_S>(0);
+    WaitFlag<HardEvent::V_S>(0);
+    const float lo = scratch.GetValue(0);
+    const float hi = scratch.GetValue(1);
+    return lo >= -kPrefixSafe && hi <= kPrefixSafe && hi - lo <= kPrefixSafe;
+}
+
 // Precomputed full gate-ratio matrix used by the chunk64-style Producer.
 // Inverse and QKMask consume the same immutable ratio tile in their own phase.
 template <bool kUseDiff>

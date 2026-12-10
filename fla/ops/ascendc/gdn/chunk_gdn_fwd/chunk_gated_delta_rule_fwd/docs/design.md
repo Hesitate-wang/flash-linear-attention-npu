@@ -227,7 +227,7 @@ FP32 UB VNew, computes VNewG in FP32, converts only that Cube operand to BF16,
 and uploads VNewG/Right to L1. D likewise Fixpipes its two state-column panels
 as FP32 NZ UB, each panel split by rows between the AIVs; StateAdd reads FP32 D
 directly without a BF16 round trip. The FP32 state and BF16 H mirror remain
-separate. The next decay is prepared between the two StateAdd halves.
+separate. The next decay is prepared between the two StateAdd halves. Its safe/diff selection follows chunk64 `GateRatioSafe`: reduce min/max over only the valid cumsum rows, reject absolute values or a max/min span beyond 80, and read lastEnergy at `rows-1`; the pipeline does not use the legacy `DecayOf()` helper.
 
 Consumer AIC (chunk64 RunCubePrepare -> RunCubeQs -> RunCubeAfterWu):
   prime T/APrime pair 0/1, M_MTE1(0) and L0 releases 0..5
