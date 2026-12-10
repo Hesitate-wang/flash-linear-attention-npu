@@ -50,6 +50,101 @@ __aicore__ inline void StoreNdFromEvenOdd(__ubuf__ bfloat16_t *nd, uint32_t row,
     StoreAlign<bfloat16_t, StoreDist::DIST_NORM_B16>(nd + row * static_cast<uint32_t>(kDim), lo, m128);
 }
 
+// Chunk64-style sparse output store. The caller owns AIV row/tail selection;
+// this helper only computes the public BSND offset and issues the MTE3 write.
+__aicore__ inline void StoreOutput(GlobalTensor<bfloat16_t> &gmO, LocalTensor<bfloat16_t> &ubO, int64_t batch,
+                                   int64_t token, uint32_t head, uint32_t rows, uint32_t valueHeads, uint32_t tokens)
+{
+    if (rows == 0) {
+        return;
+    }
+    DataCopyExtParams params{};
+    params.blockCount = static_cast<uint16_t>(rows);
+    params.blockLen = static_cast<uint32_t>(kDim * sizeof(bfloat16_t));
+    params.srcStride = 0;
+    params.dstStride = static_cast<uint32_t>((valueHeads - 1U) * kDim * sizeof(bfloat16_t));
+    params.rsv = 0;
+    const int64_t offset = ((batch * tokens + token) * valueHeads + head) * kDim;
+    DataCopyPad(gmO[offset], ubO, params);
+}
+
+// Pure GM/UB/L1 movement primitives for the sparse pipeline. Synchronization
+// remains with the Producer/Consumer orchestration in the pipeline header.
+template <typename T>
+__aicore__ inline void CopyUbToGm(GlobalTensor<T> &dst, LocalTensor<T> &src, int64_t offset, uint32_t count)
+{
+    if (count == 0) {
+        return;
+    }
+    const uint32_t bytes = count * static_cast<uint32_t>(sizeof(T));
+    if (bytes >= 32U && (bytes & 31U) == 0U) {
+        DataCopy(dst[offset], src, count);
+        return;
+    }
+    DataCopyExtParams params{};
+    params.blockCount = 1;
+    params.blockLen = bytes;
+    params.srcStride = 0;
+    params.dstStride = 0;
+    params.rsv = 0;
+    DataCopyPad(dst[offset], src, params);
+}
+
+__aicore__ inline void CopyPaddedNz32ToL1(LocalTensor<bfloat16_t> l1, LocalTensor<bfloat16_t> nz)
+{
+    constexpr uint16_t nFrac = static_cast<uint16_t>(kDim / 16);
+    DataCopy(l1, nz, DataCopyParams(nFrac, static_cast<uint16_t>(kBt), 1, 0));
+}
+
+// Sixteen padded rows per AIV. The source gap is the bank pad and the
+// destination gap is the other AIV's half of the full 32-row tile.
+__aicore__ inline void CopyHalfNz32(LocalTensor<bfloat16_t> l1, LocalTensor<bfloat16_t> nz, uint32_t row0,
+                                    uint32_t col0 = 0, uint32_t nCols = kDim)
+{
+    const uint16_t nFrac = static_cast<uint16_t>(nCols / 16);
+    constexpr uint16_t burst = static_cast<uint16_t>(16 * 16 * sizeof(bfloat16_t) / 32);
+    constexpr uint16_t gap = static_cast<uint16_t>((kBt - 16) * 16 * sizeof(bfloat16_t) / 32);
+    DataCopy(l1[col0 * kBt + row0 * 16], nz[col0 * kHalfNzBlkStride], DataCopyParams(nFrac, burst, 1, gap));
+}
+
+// Copy this AIV's 64 state rows into the shared 128-row H image. No flags.
+__aicore__ inline void CopyStatePanels32(LocalTensor<bfloat16_t> l1, LocalTensor<bfloat16_t> state, uint32_t sub,
+                                         uint32_t fc0, uint32_t nFc)
+{
+    constexpr uint32_t kRows = 64;
+    constexpr uint32_t kFull = 128;
+    constexpr uint16_t kBurst = static_cast<uint16_t>(kRows * 16 * sizeof(bfloat16_t) / 32);
+    for (uint32_t fc = fc0; fc < fc0 + nFc; ++fc) {
+        DataCopy(l1[fc * kFull * 16 + sub * kRows * 16], state[fc * kRows * 16], DataCopyParams(1, kBurst, 0, 0));
+    }
+}
+
+// The export VF already produced ND hat and rstd; this helper only stores them.
+__aicore__ inline void StoreHat(GlobalTensor<bfloat16_t> &hatGm, GlobalTensor<float> &rstdGm,
+                                LocalTensor<bfloat16_t> &hatUb, LocalTensor<float> &rstdUb, int64_t token,
+                                uint32_t rows)
+{
+    CopyUbToGm(hatGm, hatUb, token * kDim, rows * static_cast<uint32_t>(kDim));
+    CopyUbToGm(rstdGm, rstdUb, token, rows);
+}
+
+template <typename T>
+__aicore__ inline void LoadInitialState(GlobalTensor<T> &src, LocalTensor<T> &dst, int64_t elem, int32_t readyEvent)
+{
+    constexpr uint32_t nElem = 64 * 128;
+    DataCopy(dst, src[elem], nElem);
+    SetFlag<HardEvent::MTE2_V>(readyEvent);
+}
+
+// Store one complete 64x128 ND tile for this AIV. The caller owns all events.
+__aicore__ inline void StoreH(GlobalTensor<bfloat16_t> &gmH, LocalTensor<bfloat16_t> &ubHnd, int64_t tile,
+                              uint32_t valueHeads, uint32_t head, uint32_t sub)
+{
+    const int64_t row0 = static_cast<int64_t>(sub) * 64;
+    const int64_t base = ((tile * valueHeads + head) * kDim + row0) * kDim;
+    DataCopy(gmH[base], ubHnd, 64U * static_cast<uint32_t>(kDim));
+}
+
 // Sum of squares for rows [2*base, 2*base+2). Means land in m0/m1 with eps
 // already added. The next pair's loads sit between Sqrt and Div so the sqrt
 // latency is covered by useful work instead of a stall per row.
