@@ -87,9 +87,9 @@ All state-dependent Consumer data use two 64-column panels. T@Kbg and the full U
 
 ## 7. Synchronization
 
-Cube helpers only issue loads, Mmad and Fixpipe. ProducerRole and ConsumerRole explicitly orchestrate all MTE1_M, M_MTE1, M_FIX, FIX_M and FIX_MTE1 events; compute primitives do not hide data movement or synchronization. QExp has its own mode-4 AIV-to-AIC ready event, consumed before QS-C1 loads it. FIX_M releases are region-specific: 0 for U/VNew, 1 for W, 2 for QS/O, 3 for D-C1 and 4 for D-C2. Each is primed at pipeline entry, set after its region's final Fixpipe, awaited before the next initialization of that region and drained at pipeline exit. QS-C2 publishes one M_MTE1(0) release for both ordered QS GEMMs. D-C1 uses M_MTE1(0) to release its B bank for the VNew prefetch, while D-C2 publishes M_MTE1(1) for the final O.
+Cube helpers only issue loads, Mmad and Fixpipe. ProducerRole and ConsumerRole explicitly orchestrate all MTE1_M, M_MTE1, M_FIX, FIX_M and FIX_MTE1 events; compute primitives do not hide data movement or synchronization. QExp has its own mode-2 AIV-to-AIC ready event, aggregated across both AIVs and consumed before QS-C1 loads it. FIX_M releases are region-specific: 0 for U/VNew, 1 for W, 2 for QS/O, 3 for D-C1 and 4 for D-C2. Each is primed at pipeline entry, set after its region's final Fixpipe, awaited before the next initialization of that region and drained at pipeline exit. QS-C2 publishes one M_MTE1(0) release for both ordered QS GEMMs. D-C1 uses M_MTE1(0) to release its B bank for the VNew prefetch, while D-C2 publishes M_MTE1(1) for the final O.
 
-Mode-4 ownership is chunk-relative:
+Producer keeps the existing chunk-relative mode-4/mode-2 ownership:
 
 - `kProdK` / `kProdQ`: the owner has published full normalized K/Q to L1; AIC waits only for that owner.
 - `kProdKkt` / `kProdQK`: AIC has delivered a full 64x64 result to the owner AIV.
@@ -136,7 +136,7 @@ Consumer both AIVs execute identical stages on rows 0–15 and 16–31. Normaliz
 
 ### 9.3 Synchronization and lifetime
 
-Mode-4 remains group-local and owner-specific. AIV publishes base IDs to its AIC; AIC waits or publishes with the existing owner `+16` convention. Cross-group mode-0 production and consumption use separate set/wait sites.
+Consumer group-local readiness uses mode-2 aggregation rather than owner-specific mode-4 base/+16 routing: both half-row AIVs set the same base ID and AIC waits once; AIC sets once to release both AIVs. Cross-group mode-0 production and consumption and Producer's local mode-4 channels are unchanged.
 
 | Channel | IDs / scope | Producer | Consumer |
 | --- | --- | --- | --- |
@@ -147,17 +147,17 @@ Mode-4 remains group-local and owner-specific. AIV publishes base IDs to its AIC
 
 Consumer primes generations 0/1; Producer drains the final one or two generations. Dummy rounds contain no GM access but retain the same credit order. Consumer T/APrime L1 slots use parity. `MTE2_MTE1{0,1}` and `{2,3}` are ready events; `MTE1_MTE2{0,1}` and `{2,3}` are independent releases after the final L1-to-L0 read. A later same-slot GM copy waits only its matching release, and the chain tail drains the final active slots.
 
-Consumer group-local mode-4 readiness follows chunk64 `AicWaitBoth`/`AicPublishToBoth`: both half-row AIVs publish base/`+16` IDs and AIC waits both, while AIC publishes each result to both AIVs.
+Consumer group-local mode-2 readiness aggregates both AIVs instead of chunk64 `AicWaitBoth`/`AicPublishToBoth`: each half-row AIV publishes the same base ID and AIC waits once, while AIC publishes one result event to both AIVs.
 
 | Flag | Producer of the event | Consumer wait point (chunk64 equivalent) |
 | --- | --- | --- |
 | `kPipeKbgPairDone` | Both AIVs set mode-2 ID 8 after K/Kbg L1 upload | AIC waits once on MTE1 before the T load and `T@Kbg`; the wait completes only after both AIVs report (`kConsW`; Vb precedes Kbg on MTE3, so this also covers `kConsU`) |
-| `kFlagQ` | AIV after QExp L1 upload | AIC before QS-C1 (`kConsQExp`) |
-| `kFlagH0` / `kFlagH` | AIV after each StateAdd panel's H upload | AIC before QS-C1 / QS-C2 (`kConsS` / `kConsS1`) |
-| `kFlagP` / `kFlagP1` | AIC after each W@H VNew FP32 Fixpipe | AIV before the matching VNewG panel (`kConsP` / `kConsP1`) |
-| `kFlagV` / `kFlagV1` | AIV after each VNewG L1 panel | AIC before D-C1 / D-C2; `[V,K]` state waits both before D-C1 (`kConsRight` / `kConsRight1`) |
-| `kFlagD` / `kFlagD1` | AIC after each D state-column panel Fixpipe | AIV before StateAdd-C1 / C2 (`kConsD` / `kConsD1`) |
-| `kFlagO` | AIC after the scaled O Fixpipe | AIV MTE3 before the O store (`kConsOL`) |
+| `kPipeQPairDone` | AIV after QExp L1 upload | AIC before QS-C1 (`kConsQExp`) |
+| `kPipeHPairDone` | AIV after each StateAdd panel's H upload, shared by H0/H | AIC before QS-C1 / QS-C2 (`kConsS` / `kConsS1`) |
+| `kPipeVnewPairDone` | AIC after each W@H VNew FP32 Fixpipe, shared by P/P1 | AIV before the matching VNewG panel (`kConsP` / `kConsP1`) |
+| `kPipeVgPairDone` | AIV after each VNewG L1 panel, shared by V/V1 | AIC before D-C1 / D-C2; `[V,K]` state waits both before D-C1 (`kConsRight` / `kConsRight1`) |
+| `kPipeDPairDone` | AIC after each D state-column panel Fixpipe, shared by D/D1 | AIV before StateAdd-C1 / C2 (`kConsD` / `kConsD1`) |
+| `kPipeOPairDone` | AIC after the scaled O Fixpipe | AIV MTE3 before the O store (`kConsOL`) |
 
 There is no Consumer O-store acknowledgement. As in chunk64, `kFlagV(i+1)` is set on AIV MTE3 behind the O store of chunk `i`, and the AIC waits it before D-C1 and therefore before the next O Fixpipe overwrites `ubO_`. The legacy route keeps `kFlagOd`.
 

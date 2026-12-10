@@ -21,9 +21,17 @@ constexpr uint16_t kPipeKFlags[2] = {10, 11};
 constexpr uint16_t kPipeQFlags[2] = {14, 15};
 constexpr uint16_t kPipeTPairDone = 2;
 constexpr uint16_t kPipeAttnPairDone = 4;
-// Consumer K/Kbg mode-2 pair completion. One AIC wait covers both AIV uploads.
-// ID 8 has no active mode-0/2/4 channel in this pipeline.
+// Consumer mode-2 IDs are disjoint from mode-0 {7,10,11,12,13,14,15}.
+// Two-half generations share an ID only when Set/Wait order is identical.
+constexpr uint16_t kPipeVbPairDone = 0;
+constexpr uint16_t kPipeHPairDone = 1;
+constexpr uint16_t kPipeOPairDone = 2;
+constexpr uint16_t kPipeVnewPairDone = 4;
+constexpr uint16_t kPipeVgPairDone = 5;
+constexpr uint16_t kPipeDPairDone = 6;
 constexpr uint16_t kPipeKbgPairDone = 8;
+constexpr uint16_t kPipeQPairDone = 9;
+static_assert(kPipeVbPairDone != kPipeKbgPairDone);
 // Consumer mode-4 L1 readiness. Vb is independent of K/Kbg, so it must not
 // share kFlagQk's notification and wait chain.
 constexpr uint16_t kFlagVb = 15;
