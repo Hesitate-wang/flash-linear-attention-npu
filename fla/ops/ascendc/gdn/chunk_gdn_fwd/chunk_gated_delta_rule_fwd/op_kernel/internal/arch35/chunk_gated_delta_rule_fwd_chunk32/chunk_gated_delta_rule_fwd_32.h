@@ -597,30 +597,6 @@ private:
         SetFlag<HardEvent::MTE2_V>(0);
     }
 
-    __aicore__ inline void PreparePipelineDecay(uint32_t chunk);
-
-    __aicore__ inline void IssuePipelineInitialState();
-
-    __aicore__ inline void ConvertPipelineInitialState();
-
-    __aicore__ inline void IssuePipelineGate(uint32_t chunk);
-
-    __aicore__ inline void PreparePipelineGate(uint32_t chunk);
-
-    __aicore__ inline void IssuePipelineV(uint32_t chunk);
-
-    __aicore__ inline void ComputePipelineVb(uint32_t chunk);
-
-    __aicore__ inline void IssuePipelineNormalizedK(uint32_t chunk);
-
-    __aicore__ inline void IssuePipelineNormalizedQ(uint32_t chunk);
-
-    __aicore__ inline void IssuePipelineNormalizedPair(uint32_t chunk);
-
-    __aicore__ inline void ComputePipelineKbg(uint32_t chunk);
-
-    __aicore__ inline void UploadPipelineOperands(uint32_t chunk);
-
     __aicore__ inline bool KeyOwner() const
     {
         return group_ <= 1U || (headIdx_ % group_) == 0U;
@@ -911,8 +887,6 @@ private:
         CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagV);
     }
 
-    __aicore__ inline void EmitPipelineV(LocalTensor<float> decay, uint32_t col0);
-
     __aicore__ inline void StoreOutput(uint32_t chunk)
     {
         // The caller has waited kFlagO. The fixpipe already multiplied by scale_.
@@ -1053,10 +1027,6 @@ private:
             ApplyDGeneral(decay, upload);
         }
     }
-
-    __aicore__ inline void ApplyPipelineD(uint32_t chunk);
-
-
 
     __aicore__ inline LocalTensor<float> L0COf(uint8_t bank)
     {
@@ -1212,16 +1182,6 @@ private:
         }
     }
 
-    __aicore__ inline void LoadPipelineHCols(uint32_t slot, LocalTensor<bfloat16_t> dst, uint32_t colFrac);
-
-    __aicore__ inline bool PipelineStateVFirst() const;
-
-    __aicore__ inline void RunPipelinePrepare(uint32_t chunk);
-
-    __aicore__ inline void RunPipelineQs(uint32_t chunk);
-
-    __aicore__ inline void RunPipelineAfterWu(uint32_t chunk);
-
     // Columns 0-63. Panels 0-3 are copied before the second saxpy, so this half
     // runs while columns 64-127 are still being updated. W stays the full K.
     __aicore__ inline void MatmulWHCols0To63()
@@ -1238,8 +1198,6 @@ private:
         WaitFlag<HardEvent::MTE1_M>(1);
         MmadL0ToL0C(l0A_[0], l0B_[0], l0C0_, kBt, 64, kDim, false);
     }
-
-    __aicore__ inline void FixpipePipelineVnew(uint32_t col0, uint16_t flag);
 
     // Columns 64-127, then the fixpipe of u is v_new. L0C is n-major, so those
     // columns of a [32, 128] tile start at 2048 floats.
@@ -1876,37 +1834,11 @@ private:
         WaitFlag<HardEvent::FIX_M>(1);
     }
 
-    __aicore__ inline void CompletePipelineNormalized(uint32_t first);
-
-    __aicore__ inline void LoadPipelineProducerInputs(uint32_t chunk);
-
-    __aicore__ inline void PreparePipelineProducerK(uint32_t chunk);
-
-    __aicore__ inline void PipelineKkt(uint32_t chunk);
-
-    __aicore__ inline void PipelineQk(uint32_t chunk);
-
-    __aicore__ inline void PreparePipelineProducerGate(uint32_t chunk);
-
-    __aicore__ inline void PreparePipelineProducerQ(uint32_t chunk);
-
-    __aicore__ inline void BuildPipelineProducerInverse(uint32_t chunk);
-
-    __aicore__ inline void BuildPipelineProducerAPrime(uint32_t chunk);
-
     __aicore__ inline void RunPipelineProducerAiv();
 
     __aicore__ inline void RunPipelineProducerAic();
 
-    __aicore__ inline void LoadPipelineMatrix(uint32_t pair, bool isT);
-
-    __aicore__ inline void DrainPipelineMatrixReleases();
-
     __aicore__ inline void RunPipelineConsumerAic();
-
-    __aicore__ inline void StorePipelineH(uint32_t chunk);
-
-    __aicore__ inline void StorePipelineState(int64_t elem);
 
     __aicore__ inline void RunPipelineConsumerAiv();
 
