@@ -741,10 +741,10 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineAfterWu(uint32_t chunk)
     LocalTensor<float> qs = l0CQs_[chunk & 1U];
     const bool stateVFirst = PipelineStateVFirst();
     WaitFlag<HardEvent::M_FIX>(0);
-    // Publish T@Vb only after previous-O M_MTE1(0) was consumed at B3 in QS.
-    // This token releases T's A0 before W overwrites it below.
-    SetFlag<HardEvent::M_MTE1>(0);
-    WaitFlag<HardEvent::M_MTE1>(0);
+    // T@Vb's M_FIX above already retired its L0A read, so W may overwrite A0
+    // without a local M_MTE1(0) set/wait self-drain. The M_MTE1(0) token stays
+    // pair-granular: QS consumes the previous O's release, and the two sets
+    // below release A0 for D and B3/O for the next chunk.
     WaitFlag<HardEvent::FIX_MTE1>(0);
     Sparse::LoadL1ToL0A(l1W_[slot], l0A_[0], kBt, kDim, false);
     SetFlag<HardEvent::MTE1_M>(0);
