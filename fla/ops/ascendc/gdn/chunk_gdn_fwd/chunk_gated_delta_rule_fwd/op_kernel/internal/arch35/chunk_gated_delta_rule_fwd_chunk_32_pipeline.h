@@ -15,6 +15,24 @@
 namespace GdnFwd32 {
 using namespace AscendC;
 
+// Shared by the legacy PublishKFlag/PublishQFlag paths.
+template <bool kFastInfer>
+__aicore__ inline void
+Kernel<kFastInfer>::PublishPipelineProducerNorm(LocalTensor<bfloat16_t> &nz, LocalTensor<bfloat16_t> l1,
+                                                GlobalTensor<bfloat16_t> &gm, uint32_t chunk, bool isK)
+{
+    const uint32_t pair = chunk >> 1U;
+    SetFlag<HardEvent::V_MTE3>(0);
+    WaitFlag<HardEvent::V_MTE3>(0);
+    Sparse::CopyPaddedNz32ToL1(l1, nz);
+    CrossCoreSetFlag<0x4, PIPE_MTE3>(isK ? kFlagQk : kFlagQ);
+    DataCopy(gm[RecordElem(chunk, kNz32Elems)], nz, kNz32Elems);
+    if (pair >= 2U) {
+        CrossCoreWaitFlag<0x0, PIPE_MTE3>((isK ? kPipeKFlags[(pair - 2U) & 1U] : kPipeQFlags[(pair - 2U) & 1U]));
+    }
+    CrossCoreSetFlag<0x0, PIPE_MTE3>((isK ? kPipeKFlags[pair & 1U] : kPipeQFlags[pair & 1U]));
+}
+
 // Parity-owned normalization, gate ratios, inverse and T/APrime scheduling.
 template <bool kFastInfer>
 __aicore__ inline void Kernel<kFastInfer>::RunPipelineProducerAiv()
