@@ -852,11 +852,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
             } else {
                 Sparse::BetaSigmoidVF<false>(ubGateBeta_[slot], ubGateBe_[slot]);
             }
-            if constexpr (kFastInfer) {
-                Sparse::CumsumExp2VF<false>(ubGateG_[slot], ubGateEg_[slot], ubSh_);
-            } else {
-                Sparse::CumsumExp2VF<true>(ubGateG_[slot], ubGateEg_[slot], ubSh_);
-            }
+            Sparse::CumsumExp2VF<false, true>(ubGateG_[slot], ubGateEg_[slot], ubSh_, ChunkRows(chunk));
         }
         // The initial-state GM read rides MTE2 event 2 behind gate/V(0). Its
         // staging (ubD_/ubNdF_) is idle until the first D Fixpipe.
@@ -1035,7 +1031,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
             const uint32_t chunk = 0;
             const uint32_t slot = chunk % 3U;
             const uint32_t rows = ChunkRows(chunk);
-            pipelineUseDiff_ = !Sparse::GateRatioSafe(ubGateEg_[slot][kEgPrefix], ubScratch_, rows);
+            pipelineUseDiff_ = !Sparse::GateRatioSafe(ubGateEg_[slot]);
             pipelineDecay_ = ubGateEg_[slot].GetValue(rows - 1U);
             // The raw gate is dead after cumsum. Reuse it for the 32 decay factors;
             // chunk+3 reloads this slot only after both current VNew panels consumed it.
@@ -1075,11 +1071,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
                     } else {
                         Sparse::BetaSigmoidVF<false>(ubGateBeta_[slot], ubGateBe_[slot]);
                     }
-                    if constexpr (kFastInfer) {
-                        Sparse::CumsumExp2VF<false>(ubGateG_[slot], ubGateEg_[slot], ubSh_);
-                    } else {
-                        Sparse::CumsumExp2VF<true>(ubGateG_[slot], ubGateEg_[slot], ubSh_);
-                    }
+                    Sparse::CumsumExp2VF<false, true>(ubGateG_[slot], ubGateEg_[slot], ubSh_, ChunkRows(next));
                 }
                 // Compute the next chunk's Vb.
                 {
@@ -1198,7 +1190,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
                 const bool hasNext = chunk + 1U < nChunk_;
                 const float decay = pipelineDecay_;
                 CrossCoreWaitFlag<0x2, PIPE_V>(kPipeDPairDone);
-                Sparse::SaxpyStateVF(ubStateF_, ubState_, ubDF_, decay, 0, 8);
+                Sparse::UpdateStateHalf(ubStateF_, ubState_, ubDF_, decay, 0, hasNext, finalFp32_ != 0);
                 SetFlag<HardEvent::V_MTE3>(1);
                 if (hasNext) {
                     WaitFlag<HardEvent::V_MTE3>(1);
@@ -1207,7 +1199,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
                     // Prepare the next chunk's decay while the second D panel is pending.
                     const uint32_t slot = (chunk + 1U) % 3U;
                     const uint32_t rows = ChunkRows(chunk + 1U);
-                    pipelineUseDiff_ = !Sparse::GateRatioSafe(ubGateEg_[slot][kEgPrefix], ubScratch_, rows);
+                    pipelineUseDiff_ = !Sparse::GateRatioSafe(ubGateEg_[slot]);
                     pipelineDecay_ = ubGateEg_[slot].GetValue(rows - 1U);
                     if (pipelineUseDiff_) {
                         Sparse::VnewDecayVF<true>(ubGateG_[slot], ubGateEg_[slot]);
@@ -1217,7 +1209,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
                 }
 
                 CrossCoreWaitFlag<0x2, PIPE_V>(kPipeDPairDone);
-                Sparse::SaxpyStateVF(ubStateF_, ubState_, ubDF_, decay, 8, 8);
+                Sparse::UpdateStateHalf(ubStateF_, ubState_, ubDF_, decay, 8, hasNext, finalFp32_ != 0);
                 SetFlag<HardEvent::V_MTE3>(2);
                 if (hasNext) {
                     WaitFlag<HardEvent::V_MTE3>(2);

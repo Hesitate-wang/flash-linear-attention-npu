@@ -236,3 +236,31 @@ This is a code-organization change only. The successful device results from earl
 - Consumer mode-2 IDs are now disjoint from mode-0 `{7,10,11,12,13,14,15}`: Vb=0, H0/H=1, O=2, P/P1=4, V/V1=5, D/D1=6, K/Kbg=8, QExp=9. H/P/V/D share IDs only within ordered two-half generations, whose Set and Wait sequences match; Vb and K/Kbg remain independent because their wait order differs.
 - This is a synchronization-domain conversion, not a removal of K/Kbg, QExp, H, VNewG, D or O readiness requirements.
 - An earlier mode-2 aggregation experiment timed out and was rolled back. This change does not establish that the timeout is resolved: synchronization stress, odd/even tails, empty chains, mode-0/mode-2 flag-ID overlap and on-device validation are still required before correctness or performance can be claimed.
+
+### Chunk32 sparse Consumer gate candidate (pending Ascend950 measurements)
+
+C0 reduces valid prefix lanes in registers before Exp and stores min/max in
+FP32 EG[96:98] of the corresponding three-way gate slot. The Consumer never
+reads the Producer-style unsafe count or exports G, so it skips both writes.
+C1 reads the extrema after the existing V_S fence, with the same absolute and
+span checks and last valid energy. No new allocation or cross-core event.
+This removes the late prefix reload and separate reduction VF per AIV/chunk.
+
+Local checks covered call sites and a 3,200-case host model of valid-row
+selection and slot reuse (1–32 rows). Device compilation and accuracy remain
+pending. Compare baseline and candidate on chunk32 slim, packed empty/tail
+chains, and prefix extremes around ±80 and span 80. After accuracy, compare
+both chunk32 perf cases under identical warmup and sampling settings using
+msprof op_summary Task Duration(us). Confirm sparse dispatch in both runs.
+
+### Chunk32 sparse StateAdd writeback candidate
+
+Each 512-element group issues four contiguous FP32 stores, packs four BF16
+vectors, then issues four contiguous BF16 stores. Both D waits and the early
+H1 release remain unchanged. On the last chunk only the final output image
+is written. Per Consumer AIV this saves 16 KiB of BF16 writes for FP32 output
+or 32 KiB of FP32 writes for BF16 output.
+A host C++ mock compared the original and new VF for both halves and all
+three write modes, including untouched buffers. All six checks passed.
+Verify both final dtypes and single/multi-chunk chains on device. Compare
+against the gate-only candidate and inspect register spills and VEC duration.
