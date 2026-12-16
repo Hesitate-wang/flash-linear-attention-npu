@@ -10,7 +10,7 @@
 #ifndef CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32_VECTOR_H
 #define CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32_VECTOR_H
 
-#include "../gdn_common.h"
+#include "chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32_layout.h"
 
 namespace GdnFwd32::Sparse {
 using namespace AscendC;

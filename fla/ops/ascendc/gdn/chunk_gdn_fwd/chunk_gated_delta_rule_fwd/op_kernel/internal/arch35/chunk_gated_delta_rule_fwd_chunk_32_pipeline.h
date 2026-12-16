@@ -8,7 +8,7 @@
 #ifndef CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32_PIPELINE_H
 #define CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32_PIPELINE_H
 
-#include "../gdn_common.h"
+#include "chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32_layout.h"
 #include "chunk_gated_delta_rule_fwd_chunk_32_cube.h"
 #include "chunk_gated_delta_rule_fwd_chunk_32_vector.h"
 

@@ -193,6 +193,7 @@ public:
         ubVn_ = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kUbVn);
         ubVg_ = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kUbVg);
         ubO_ = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kUbO);
+        ubOfp32_ = buf.template GetBuffer<BufferType::ASCEND_UB, float>(kUbOfp32);
         ubD_ = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kUbD);
         ubEye_ = buf.template GetBuffer<BufferType::ASCEND_UB, float>(kUbEye);
         ubSh_ = buf.template GetBuffer<BufferType::ASCEND_UB, uint32_t>(kUbSh);
@@ -889,7 +890,14 @@ private:
 
     __aicore__ inline void StoreOutput(uint32_t chunk)
     {
-        // The caller has waited kFlagO. The fixpipe already multiplied by scale_.
+        if (scale_ == 1.0f) {
+            CrossCoreWaitFlag<0x4, PIPE_MTE3>(kFlagO);
+        } else {
+            CrossCoreWaitFlag<0x4, PIPE_V>(kFlagO);
+            ScaleOutputVF(ubOfp32_, ubO_, scale_);
+            SetFlag<HardEvent::V_MTE3>(0);
+            WaitFlag<HardEvent::V_MTE3>(0);
+        }
         // Public o is BSND [B,T,Hv,V]. UB holds this head's rows packed, so each
         // row is stored with a stride of (Hv-1)*V instead of an ACLNN transpose.
         const uint32_t rows = ChunkRows(chunk);
@@ -1307,7 +1315,11 @@ private:
 
     __aicore__ inline void FixpipeScaledO()
     {
-        FixpipeHalfBf16(ubO_, l0C0_, kBt, kDim, scale_);
+        if (scale_ == 1.0f) {
+            FixpipeHalfBf16(ubO_, l0C0_, kBt, kDim);
+        } else {
+            FixpipeFp32Ub<true>(ubOfp32_, l0C0_, kBt, kDim);
+        }
         SetFlag<HardEvent::FIX_M>(0);
         CrossCoreSetFlag<0x4, PIPE_FIX>(kFlagO);
         CrossCoreSetFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagO + kAiv1));
@@ -1419,7 +1431,6 @@ private:
                     PublishQ();
                     PublishQFlag(nxt);
                 }
-                CrossCoreWaitFlag<0x4, PIPE_MTE3>(kFlagO);
                 StoreO(c);
             }
             constexpr uint32_t nElem = 64 * 128;
@@ -1662,7 +1673,6 @@ private:
                 PublishQ();
                 PublishQFlag(nxt);
             }
-            CrossCoreWaitFlag<0x4, PIPE_MTE3>(kFlagO);
             StoreO(c);
         }
     }
@@ -1942,7 +1952,8 @@ private:
     bool isProducer_ = false;
     float pipelineDecay_ = 0.f;
     bool pipelineUseDiff_ = false;
-    float scale_ = 0.f;
+    LocalTensor<float> ubOfp32_;
+    float scale_ = 1.f;
     bool hasWork_ = false;
 };
 
