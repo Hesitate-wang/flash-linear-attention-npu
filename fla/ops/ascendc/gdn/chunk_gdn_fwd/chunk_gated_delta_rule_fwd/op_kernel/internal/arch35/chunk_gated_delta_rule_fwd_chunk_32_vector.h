@@ -10,7 +10,6 @@
 #ifndef CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32_VECTOR_H
 #define CHUNK_GATED_DELTA_RULE_FWD_CHUNK_32_VECTOR_H
 
-
 #include "../gdn_common.h"
 
 namespace GdnFwd32::Sparse {
@@ -93,6 +92,20 @@ __aicore__ inline void CopyPaddedNz32ToL1(LocalTensor<bfloat16_t> l1, LocalTenso
 {
     constexpr uint16_t nFrac = static_cast<uint16_t>(kDim / 16);
     DataCopy(l1, nz, DataCopyParams(nFrac, static_cast<uint16_t>(kBt), 1, 0));
+}
+
+// Keep the record pitch for host compatibility. Each AIV reads one contiguous
+// half from GM and restores the one-block bank pad between UB panels.
+constexpr uint32_t kNormHalfElems = 16 * kDim;
+static_assert(2 * kNormHalfElems <= kNz32Elems);
+static_assert(kHalfNzBlkStride == 17 && kNzBlkStride == 33);
+
+__aicore__ inline void StoreNormHalves(GlobalTensor<bfloat16_t> gm, LocalTensor<bfloat16_t> nz)
+{
+    // Each 512-byte burst skips the other half and the Producer bank pad.
+    const auto params = DataCopyParams(kDim / 16, 16, kNzBlkStride - 16, 0);
+    DataCopy(gm, nz, params);
+    DataCopy(gm[kNormHalfElems], nz[16 * 16], params);
 }
 
 // Sixteen padded rows per AIV. The source gap is the bank pad and the

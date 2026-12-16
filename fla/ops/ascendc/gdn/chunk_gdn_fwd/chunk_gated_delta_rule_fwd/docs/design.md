@@ -126,7 +126,7 @@ This route changes no public interface, CPU golden, numerical formula or output 
 | C1 | Consumer AIC + both AIV | `U=T@Vb`, `W=T@Kbg`, `VNew=U+W@H` | VNew/VNewG and recurrent state |
 | C2 | Consumer AIC + both AIV | `O=APrime@VNew+QExp@H`, `D=K^T@VNewG` | Public O/H/final state |
 
-Producer and Consumer retain the existing UB/L1/L0 absolute maps. The pipeline adds only GM workspace; public A remains optional and is never used as the T exchange buffer. Normalized Q/K records preserve the current 32-row padded-NZ UB representation: eight panels, each with 32 data blocks and one 32-byte bank pad, totaling 8448 bytes. This avoids the tight-NZ stride mismatch in the earlier abandoned implementation.
+Producer and Consumer retain the existing UB/L1/L0 absolute maps. The pipeline adds only GM workspace; public A remains optional and is never used as the T exchange buffer. Each normalized Q/K GM record retains its 8448-byte pitch. Producer MTE3 gathers rows 0–15 and 16–31 from the eight padded NZ panels into consecutive 4096-byte halves, leaving the final 256 bytes unused. Each Consumer AIV reads its own half with zero GM stride between bursts and inserts one 32-byte UB pad per 512-byte panel. Producer UB and L1 keep their original layouts.
 
 With `R=totalChunks*Hv`, byte regions are `[0,8448R)` for Q, `[8448R,16896R)` for K, `[16896R,18944R)` for T and `[18944R,20992R)` for APrime. T remains an ND record converted during GM-to-L1; APrime is a complete tight-NZ record written and read contiguously, matching chunk64's exchange model. Public A retains its existing ND semantics. Records are chunk-major and head-second; varlen uses the same packed chunk prefix as H export. Every record has one producer and one consumer, so no GM overwrite acknowledgement is needed. Only flag-generation credits and Consumer L1 slots require release tracking.
 
@@ -140,7 +140,7 @@ Consumer group-local readiness uses mode-2 aggregation rather than owner-specifi
 
 | Channel | IDs / scope | Producer | Consumer |
 | --- | --- | --- | --- |
-| normalized K/Q | AIV mode-0 K `{10,11}`, Q `{14,15}`, selected by `pair&1` | MTE3 set after the padded-NZ GM store; pair `p>=2` first drains `p-2` | Both AIVs join once per global pair on MTE2, then return `p+2` credit when present |
+| normalized K/Q | AIV mode-0 K `{10,11}`, Q `{14,15}`, selected by `pair&1` | MTE3 set after both half-record GM stores; pair `p>=2` first drains `p-2` | Both AIVs join once per global pair on MTE2, then return `p+2` credit when present |
 | T pair | AIC mode-0 `{7,12}` | MTE2 set after mode-2 aggregates both owner AIV stores | AIC joins before even/odd GM loads and returns `p+2` |
 | APrime pair | AIC mode-0 `{13,14}` | FIX set after mode-2 aggregation and KKT/QK UB backpressure | AIC joins before the pair GM loads and returns `p+2` |
 | T/APrime pair completion | Producer mode-2 flags 2/4 | Each valid AIV posts after its store; AIV1 posts an odd-tail dummy | Producer AIC waits once per valid local pair |
@@ -198,13 +198,13 @@ Consumer AIV, identical on both lanes except for the 16-row half:
             compute/upload QExp(0) -> kFlagQ, convert the initial state,
             upload H -> kFlagH0/kFlagH, prepare decay(0)
   for i=0..maxChunks-1:
-    when i+1 starts a pair: preload normalized K(i+1)
+    for 2 <= i+1 < nChunk: queue K(i+1) then Q(i+1) on MTE2
+      wait for each slot release and join each publication on even indices
+      signal K ready before waiting for Q
     preprocess gate/beta(i+1)
-    when the pair has an odd lane: preload normalized K(i+2)
     compute Vb(i+1) and Kbg(i+1)
     wait P0 -> VNew-decay columns 0..63 -> publish V half 0
     wait P1 -> VNew-decay columns 64..127 -> publish V half 1
-    when i+1 starts a pair: preload normalized Q(i+1), Q(i+2)
     issue gate(i+2) and V(i+2)
     upload Vb/K/Kbg and compute/upload QExp(i+1)
     wait D0 -> StateAdd columns 0..63 -> upload S half 0 and prepare decay(i+1)

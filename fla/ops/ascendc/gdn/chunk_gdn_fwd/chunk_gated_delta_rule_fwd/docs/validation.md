@@ -264,3 +264,26 @@ A host C++ mock compared the original and new VF for both halves and all
 three write modes, including untouched buffers. All six checks passed.
 Verify both final dtypes and single/multi-chunk chains on device. Compare
 against the gate-only candidate and inspect register spills and VEC duration.
+
+### Chunk32 sparse normalized K/Q exchange (baseline 78952158)
+
+User profile for block 1 shows AIV MTE2 497.88/539.74 us and Scalar
+359.77/359.99 us. These counters include overlapping work. The matching
+op_summary duration and model shape are unavailable.
+
+1. Each Producer K/Q record now uses two strided UB-to-GM commands instead
+   of one flat command. The Consumer reads a contiguous 4096-byte range
+   with eight padded UB destinations. GM writes drop by 512 bytes per
+   chunk/head across K and Q. Record pitch and workspace offsets stay fixed.
+2. For chunks 2 onward, issue Q immediately after K readiness is signaled.
+   Reuse the record address, parity and credit predicate. Q still waits
+   for its previous Vector reader and its Producer publication. Gate/V
+   prefetch and both D/H generations retain their relative order.
+
+Host C++ DMA emulation matched both original 16-row UB images including
+padding and checked the unused record tail. A slot and credit model passed
+3611 chain schedules including empty chains. Source event counts matched.
+No device build or timing locally. On Ascend950 run chunk32 slim plus
+packed tails and exports before profiling the same input as the baseline.
+Compare Task Duration(us), Producer MTE3 and Consumer MTE2/Scalar. Check
+whether the extra Producer submission offsets the Consumer benefit.
