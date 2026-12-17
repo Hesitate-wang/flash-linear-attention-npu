@@ -15,7 +15,7 @@
 namespace GdnFwd32 {
 using namespace AscendC;
 
-// Shared by the legacy PublishKFlag/PublishQFlag paths.
+// Shared by sparse and legacy K/Q publication.
 template <bool kFastInfer>
 __aicore__ inline void
 Kernel<kFastInfer>::PublishPipelineProducerNorm(LocalTensor<bfloat16_t> &nz, LocalTensor<bfloat16_t> l1,
@@ -26,11 +26,85 @@ Kernel<kFastInfer>::PublishPipelineProducerNorm(LocalTensor<bfloat16_t> &nz, Loc
     WaitFlag<HardEvent::V_MTE3>(0);
     Sparse::CopyPaddedNz32ToL1(l1, nz);
     CrossCoreSetFlag<0x4, PIPE_MTE3>(isK ? kFlagQk : kFlagQ);
-    Sparse::StoreNormHalves(gm[RecordElem(chunk, kNz32Elems)], nz);
+    Sparse::StoreNormHalves(gm[RecordElem(chunk, kNormRecordElems)], nz);
     if (pair >= 2U) {
         CrossCoreWaitFlag<0x0, PIPE_MTE3>((isK ? kPipeKFlags[(pair - 2U) & 1U] : kPipeQFlags[(pair - 2U) & 1U]));
     }
     CrossCoreSetFlag<0x0, PIPE_MTE3>((isK ? kPipeKFlags[pair & 1U] : kPipeQFlags[pair & 1U]));
+}
+
+template <bool kFastInfer>
+__aicore__ inline void Kernel<kFastInfer>::PrepareProducerChunk(uint32_t chunk)
+{
+    const uint32_t pair = chunk >> 1U;
+    const uint32_t slot = pair & 1U;
+    const uint32_t gateSlot = pair % 3U;
+    WaitFlag<HardEvent::MTE2_V>(static_cast<int32_t>(slot * 3U));
+    if constexpr (kFastInfer) {
+        Sparse::L2NormNzVF(pUbK_[slot], pUbKHat_[slot]);
+    } else if (outL2_ != 0 && KeyOwner()) {
+        Sparse::L2NormNzExportVF(pUbK_[slot], pUbKHat_[slot], pUbRstd_[gateSlot]);
+    } else {
+        Sparse::L2NormNzVF(pUbK_[slot], pUbKHat_[slot]);
+    }
+    PublishPipelineProducerNorm(pUbKHat_[slot], l1PipeK_[PipelineL1Index(chunk)], normKGm_, chunk, true);
+    if constexpr (!kFastInfer) {
+        if (outL2_ != 0 && KeyOwner()) {
+            Sparse::StoreHat(kHatGm_, kRstdGm_, pUbK_[slot], pUbRstd_[gateSlot],
+                             qTokenBase_ + static_cast<int64_t>(chunk) * kBt, ChunkRows(chunk));
+            SetFlag<HardEvent::MTE3_V>(7);
+            WaitFlag<HardEvent::MTE3_V>(7);
+        }
+    }
+
+    WaitFlag<HardEvent::MTE2_V>(static_cast<int32_t>(slot * 3U + 1U));
+    if (allowNegEigval_ != 0) {
+        Sparse::ProducerGateVF<true, !kFastInfer>(
+            pUbG_[gateSlot], pUbEg_[gateSlot], pUbRawBeta_[gateSlot], pUbBe_[gateSlot], ubSh_);
+    } else {
+        Sparse::ProducerGateVF<false, !kFastInfer>(
+            pUbG_[gateSlot], pUbEg_[gateSlot], pUbRawBeta_[gateSlot], pUbBe_[gateSlot], ubSh_);
+    }
+    SetFlag<HardEvent::V_S>(0);
+
+    // Issue independent Q work before reading the gate range on the scalar pipe.
+    WaitFlag<HardEvent::MTE2_V>(static_cast<int32_t>(slot * 3U + 2U));
+    if constexpr (kFastInfer) {
+        Sparse::L2NormNzVF(pUbQ_[slot], pUbQHat_[slot]);
+    } else if (outL2_ != 0 && KeyOwner()) {
+        Sparse::L2NormNzExportVF(pUbQ_[slot], pUbQHat_[slot], pUbRstd_[gateSlot]);
+    } else {
+        Sparse::L2NormNzVF(pUbQ_[slot], pUbQHat_[slot]);
+    }
+    PublishPipelineProducerNorm(pUbQHat_[slot], l1PipeQ_[PipelineL1Index(chunk)], normQGm_, chunk, false);
+    if constexpr (!kFastInfer) {
+        if (outL2_ != 0 && KeyOwner()) {
+            Sparse::StoreHat(qHatGm_, qRstdGm_, pUbQ_[slot], pUbRstd_[gateSlot],
+                             qTokenBase_ + static_cast<int64_t>(chunk) * kBt, ChunkRows(chunk));
+            SetFlag<HardEvent::MTE3_V>(7);
+            WaitFlag<HardEvent::MTE3_V>(7);
+        }
+    }
+    // L/X can reuse the normalized buffers once both publications complete.
+    SetFlag<HardEvent::MTE3_V>(slot);
+
+    WaitFlag<HardEvent::V_S>(0);
+    const bool useDiff = pUbEg_[gateSlot].GetValue(Sparse::kEgUnsafe) != 0.0f;
+    Sparse::GateRatio32VF(pUbEg_[gateSlot], pUbRatio_[slot], useDiff);
+    if constexpr (!kFastInfer) {
+        const int64_t token = vTokenBase_ + static_cast<int64_t>(chunk) * kBt;
+        const uint32_t rows = ChunkRows(chunk);
+        if (outGA_ != 0) {
+            Sparse::CopyUbToGm(gCumsumGm_, pUbG_[gateSlot], token, rows);
+        }
+        if (outBeta_ != 0) {
+            Sparse::CopyUbToGm(betaEffGm_, pUbBe_[gateSlot], token, rows);
+        }
+        if (outGA_ != 0 || outBeta_ != 0) {
+            SetFlag<HardEvent::MTE3_V>(7);
+            WaitFlag<HardEvent::MTE3_V>(7);
+        }
+    }
 }
 
 // Parity-owned normalization, gate ratios, inverse and T/APrime scheduling.
@@ -65,107 +139,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineProducerAiv()
             CopyGmToUbRelaxed(pUbQ_[slot], qGm_, qToken * kDim, rows * static_cast<uint32_t>(kDim));
             SetFlag<HardEvent::MTE2_V>(eventBase + 2);
         }
-        // Normalize and publish K.
-        {
-            const uint32_t chunk = first;
-            const uint32_t slot = (chunk >> 1U) & 1U;
-            const uint32_t gateSlot = (chunk >> 1U) % 3U;
-            WaitFlag<HardEvent::MTE2_V>(static_cast<int32_t>(slot * 3U));
-            if constexpr (kFastInfer) {
-                Sparse::L2NormNzVF(pUbK_[slot], pUbKHat_[slot]);
-            } else if (outL2_ != 0 && KeyOwner()) {
-                Sparse::L2NormNzExportVF(pUbK_[slot], pUbKHat_[slot], pUbRstd_[gateSlot]);
-            } else {
-                Sparse::L2NormNzVF(pUbK_[slot], pUbKHat_[slot]);
-            }
-            const uint32_t pair = chunk >> 1U;
-            SetFlag<HardEvent::V_MTE3>(0);
-            WaitFlag<HardEvent::V_MTE3>(0);
-            Sparse::CopyPaddedNz32ToL1(l1PipeK_[PipelineL1Index(chunk)], pUbKHat_[slot]);
-            CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagQk);
-            Sparse::StoreNormHalves(normKGm_[RecordElem(chunk, kNz32Elems)], pUbKHat_[slot]);
-            if (pair >= 2U) {
-                CrossCoreWaitFlag<0x0, PIPE_MTE3>(kPipeKFlags[(pair - 2U) & 1U]);
-            }
-            CrossCoreSetFlag<0x0, PIPE_MTE3>(kPipeKFlags[pair & 1U]);
-            if constexpr (!kFastInfer) {
-                if (outL2_ != 0 && KeyOwner()) {
-                    Sparse::StoreHat(kHatGm_, kRstdGm_, pUbK_[slot], pUbRstd_[gateSlot],
-                                     qTokenBase_ + static_cast<int64_t>(chunk) * kBt, ChunkRows(chunk));
-                    SetFlag<HardEvent::MTE3_V>(7);
-                    WaitFlag<HardEvent::MTE3_V>(7);
-                }
-            }
-        }
-        // Produce the gate ratios.
-        {
-            const uint32_t chunk = first;
-            const uint32_t slot = (chunk >> 1U) & 1U;
-            const uint32_t gateSlot = (chunk >> 1U) % 3U;
-            WaitFlag<HardEvent::MTE2_V>(static_cast<int32_t>(slot * 3U + 1U));
-            if (allowNegEigval_ != 0) {
-                Sparse::BetaSigmoidVF<true>(pUbRawBeta_[gateSlot], pUbBe_[gateSlot]);
-            } else {
-                Sparse::BetaSigmoidVF<false>(pUbRawBeta_[gateSlot], pUbBe_[gateSlot]);
-            }
-            if constexpr (kFastInfer) {
-                Sparse::CumsumExp2VF<false>(pUbG_[gateSlot], pUbEg_[gateSlot], ubSh_);
-            } else {
-                Sparse::CumsumExp2VF<true>(pUbG_[gateSlot], pUbEg_[gateSlot], ubSh_);
-            }
-            SetFlag<HardEvent::V_S>(0);
-            WaitFlag<HardEvent::V_S>(0);
-            const bool useDiff = pUbEg_[gateSlot].GetValue(kEgUnsafe) != 0.0f;
-            Sparse::GateRatio32VF(pUbEg_[gateSlot], pUbRatio_[slot], useDiff);
-            if constexpr (!kFastInfer) {
-                const int64_t token = vTokenBase_ + static_cast<int64_t>(chunk) * kBt;
-                const uint32_t rows = ChunkRows(chunk);
-                if (outGA_ != 0) {
-                    Sparse::CopyUbToGm(gCumsumGm_, pUbG_[gateSlot], token, rows);
-                }
-                if (outBeta_ != 0) {
-                    Sparse::CopyUbToGm(betaEffGm_, pUbBe_[gateSlot], token, rows);
-                }
-                if (outGA_ != 0 || outBeta_ != 0) {
-                    SetFlag<HardEvent::MTE3_V>(7);
-                    WaitFlag<HardEvent::MTE3_V>(7);
-                }
-            }
-        }
-        // Normalize and publish Q.
-        {
-            const uint32_t chunk = first;
-            const uint32_t slot = (chunk >> 1U) & 1U;
-            const uint32_t gateSlot = (chunk >> 1U) % 3U;
-            WaitFlag<HardEvent::MTE2_V>(static_cast<int32_t>(slot * 3U + 2U));
-            if constexpr (kFastInfer) {
-                Sparse::L2NormNzVF(pUbQ_[slot], pUbQHat_[slot]);
-            } else if (outL2_ != 0 && KeyOwner()) {
-                Sparse::L2NormNzExportVF(pUbQ_[slot], pUbQHat_[slot], pUbRstd_[gateSlot]);
-            } else {
-                Sparse::L2NormNzVF(pUbQ_[slot], pUbQHat_[slot]);
-            }
-            const uint32_t pair = chunk >> 1U;
-            SetFlag<HardEvent::V_MTE3>(0);
-            WaitFlag<HardEvent::V_MTE3>(0);
-            Sparse::CopyPaddedNz32ToL1(l1PipeQ_[PipelineL1Index(chunk)], pUbQHat_[slot]);
-            CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagQ);
-            Sparse::StoreNormHalves(normQGm_[RecordElem(chunk, kNz32Elems)], pUbQHat_[slot]);
-            if (pair >= 2U) {
-                CrossCoreWaitFlag<0x0, PIPE_MTE3>(kPipeQFlags[(pair - 2U) & 1U]);
-            }
-            CrossCoreSetFlag<0x0, PIPE_MTE3>(kPipeQFlags[pair & 1U]);
-            if constexpr (!kFastInfer) {
-                if (outL2_ != 0 && KeyOwner()) {
-                    Sparse::StoreHat(qHatGm_, qRstdGm_, pUbQ_[slot], pUbRstd_[gateSlot],
-                                     qTokenBase_ + static_cast<int64_t>(chunk) * kBt, ChunkRows(chunk));
-                    SetFlag<HardEvent::MTE3_V>(7);
-                    WaitFlag<HardEvent::MTE3_V>(7);
-                }
-            }
-        }
-        // K/Q L1 and GM records are dead before normalized UB becomes L/X.
-        SetFlag<HardEvent::MTE3_V>((first >> 1U) & 1U);
+        PrepareProducerChunk(first);
         if (first + 2U < nChunk_) {
             const uint32_t chunk = first + 2U;
             const uint32_t slot = (chunk >> 1U) & 1U;
@@ -192,107 +166,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineProducerAiv()
         }
         for (uint32_t chunk = first; chunk < nChunk_; chunk += 2U) {
             if (chunk + 2U < nChunk_) {
-                // Normalize and publish the next K.
-                {
-                    const uint32_t next = chunk + 2U;
-                    const uint32_t slot = (next >> 1U) & 1U;
-                    const uint32_t gateSlot = (next >> 1U) % 3U;
-                    WaitFlag<HardEvent::MTE2_V>(static_cast<int32_t>(slot * 3U));
-                    if constexpr (kFastInfer) {
-                        Sparse::L2NormNzVF(pUbK_[slot], pUbKHat_[slot]);
-                    } else if (outL2_ != 0 && KeyOwner()) {
-                        Sparse::L2NormNzExportVF(pUbK_[slot], pUbKHat_[slot], pUbRstd_[gateSlot]);
-                    } else {
-                        Sparse::L2NormNzVF(pUbK_[slot], pUbKHat_[slot]);
-                    }
-                    const uint32_t pair = next >> 1U;
-                    SetFlag<HardEvent::V_MTE3>(0);
-                    WaitFlag<HardEvent::V_MTE3>(0);
-                    Sparse::CopyPaddedNz32ToL1(l1PipeK_[PipelineL1Index(next)], pUbKHat_[slot]);
-                    CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagQk);
-                    Sparse::StoreNormHalves(normKGm_[RecordElem(next, kNz32Elems)], pUbKHat_[slot]);
-                    if (pair >= 2U) {
-                        CrossCoreWaitFlag<0x0, PIPE_MTE3>(kPipeKFlags[(pair - 2U) & 1U]);
-                    }
-                    CrossCoreSetFlag<0x0, PIPE_MTE3>(kPipeKFlags[pair & 1U]);
-                    if constexpr (!kFastInfer) {
-                        if (outL2_ != 0 && KeyOwner()) {
-                            Sparse::StoreHat(kHatGm_, kRstdGm_, pUbK_[slot], pUbRstd_[gateSlot],
-                                             qTokenBase_ + static_cast<int64_t>(next) * kBt, ChunkRows(next));
-                            SetFlag<HardEvent::MTE3_V>(7);
-                            WaitFlag<HardEvent::MTE3_V>(7);
-                        }
-                    }
-                }
-                // Produce the next gate ratios.
-                {
-                    const uint32_t next = chunk + 2U;
-                    const uint32_t slot = (next >> 1U) & 1U;
-                    const uint32_t gateSlot = (next >> 1U) % 3U;
-                    WaitFlag<HardEvent::MTE2_V>(static_cast<int32_t>(slot * 3U + 1U));
-                    if (allowNegEigval_ != 0) {
-                        Sparse::BetaSigmoidVF<true>(pUbRawBeta_[gateSlot], pUbBe_[gateSlot]);
-                    } else {
-                        Sparse::BetaSigmoidVF<false>(pUbRawBeta_[gateSlot], pUbBe_[gateSlot]);
-                    }
-                    if constexpr (kFastInfer) {
-                        Sparse::CumsumExp2VF<false>(pUbG_[gateSlot], pUbEg_[gateSlot], ubSh_);
-                    } else {
-                        Sparse::CumsumExp2VF<true>(pUbG_[gateSlot], pUbEg_[gateSlot], ubSh_);
-                    }
-                    SetFlag<HardEvent::V_S>(0);
-                    WaitFlag<HardEvent::V_S>(0);
-                    const bool useDiff = pUbEg_[gateSlot].GetValue(kEgUnsafe) != 0.0f;
-                    Sparse::GateRatio32VF(pUbEg_[gateSlot], pUbRatio_[slot], useDiff);
-                    if constexpr (!kFastInfer) {
-                        const int64_t token = vTokenBase_ + static_cast<int64_t>(next) * kBt;
-                        const uint32_t rows = ChunkRows(next);
-                        if (outGA_ != 0) {
-                            Sparse::CopyUbToGm(gCumsumGm_, pUbG_[gateSlot], token, rows);
-                        }
-                        if (outBeta_ != 0) {
-                            Sparse::CopyUbToGm(betaEffGm_, pUbBe_[gateSlot], token, rows);
-                        }
-                        if (outGA_ != 0 || outBeta_ != 0) {
-                            SetFlag<HardEvent::MTE3_V>(7);
-                            WaitFlag<HardEvent::MTE3_V>(7);
-                        }
-                    }
-                }
-                // Normalize and publish the next Q.
-                {
-                    const uint32_t next = chunk + 2U;
-                    const uint32_t slot = (next >> 1U) & 1U;
-                    const uint32_t gateSlot = (next >> 1U) % 3U;
-                    WaitFlag<HardEvent::MTE2_V>(static_cast<int32_t>(slot * 3U + 2U));
-                    if constexpr (kFastInfer) {
-                        Sparse::L2NormNzVF(pUbQ_[slot], pUbQHat_[slot]);
-                    } else if (outL2_ != 0 && KeyOwner()) {
-                        Sparse::L2NormNzExportVF(pUbQ_[slot], pUbQHat_[slot], pUbRstd_[gateSlot]);
-                    } else {
-                        Sparse::L2NormNzVF(pUbQ_[slot], pUbQHat_[slot]);
-                    }
-                    const uint32_t pair = next >> 1U;
-                    SetFlag<HardEvent::V_MTE3>(0);
-                    WaitFlag<HardEvent::V_MTE3>(0);
-                    Sparse::CopyPaddedNz32ToL1(l1PipeQ_[PipelineL1Index(next)], pUbQHat_[slot]);
-                    CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagQ);
-                    Sparse::StoreNormHalves(normQGm_[RecordElem(next, kNz32Elems)], pUbQHat_[slot]);
-                    if (pair >= 2U) {
-                        CrossCoreWaitFlag<0x0, PIPE_MTE3>(kPipeQFlags[(pair - 2U) & 1U]);
-                    }
-                    CrossCoreSetFlag<0x0, PIPE_MTE3>(kPipeQFlags[pair & 1U]);
-                    if constexpr (!kFastInfer) {
-                        if (outL2_ != 0 && KeyOwner()) {
-                            Sparse::StoreHat(qHatGm_, qRstdGm_, pUbQ_[slot], pUbRstd_[gateSlot],
-                                             qTokenBase_ + static_cast<int64_t>(next) * kBt, ChunkRows(next));
-                            SetFlag<HardEvent::MTE3_V>(7);
-                            WaitFlag<HardEvent::MTE3_V>(7);
-                        }
-                    }
-                }
-                // K/Q L1 and GM records are dead before normalized UB becomes L/X.
-                SetFlag<HardEvent::MTE3_V>(((chunk + 2U) >> 1U) & 1U);
+                PrepareProducerChunk(chunk + 2U);
             }
             if (chunk + 4U < nChunk_) {
                 const uint32_t next = chunk + 4U;
@@ -851,11 +725,12 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
             const uint32_t slot = chunk % 3U;
             WaitFlag<HardEvent::MTE2_V>(7);
             if (allowNegEigval_ != 0) {
-                Sparse::BetaSigmoidVF<true>(ubGateBeta_[slot], ubGateBe_[slot]);
+                Sparse::ConsumerGateVF<true>(ubGateG_[slot], ubGateEg_[slot], ubGateBeta_[slot],
+                                             ubGateBe_[slot], ubSh_, ChunkRows(chunk));
             } else {
-                Sparse::BetaSigmoidVF<false>(ubGateBeta_[slot], ubGateBe_[slot]);
+                Sparse::ConsumerGateVF<false>(ubGateG_[slot], ubGateEg_[slot], ubGateBeta_[slot],
+                                              ubGateBe_[slot], ubSh_, ChunkRows(chunk));
             }
-            Sparse::CumsumExp2VF<false, true>(ubGateG_[slot], ubGateEg_[slot], ubSh_, ChunkRows(chunk));
         }
         // The initial-state GM read rides MTE2 event 2 behind gate/V(0). Its
         // staging (ubD_/ubNdF_) is idle until the first D Fixpipe.
@@ -929,7 +804,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
             const uint32_t slot = chunk & 1U;
             WaitFlag<HardEvent::MTE3_MTE2>(1U + slot);
             CrossCoreWaitFlag<0x0, PIPE_MTE2>(kPipeKFlags[0]);
-            DataCopy(cUbKnz_[slot], normKGm_[RecordElem(chunk, kNz32Elems) + normOffset], normParams);
+            DataCopy(cUbKnz_[slot], normKGm_[RecordElem(chunk, kNormRecordElems) + normOffset], normParams);
             if (2U < pairs) {
                 CrossCoreSetFlag<0x0, PIPE_MTE2>(kPipeKFlags[0]);
             }
@@ -941,7 +816,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
             const uint32_t chunk = 0;
             const uint32_t slot = chunk & 1U;
             CrossCoreWaitFlag<0x0, PIPE_MTE2>(kPipeQFlags[0]);
-            DataCopy(cUbQnz_[slot], normQGm_[RecordElem(chunk, kNz32Elems) + normOffset], normParams);
+            DataCopy(cUbQnz_[slot], normQGm_[RecordElem(chunk, kNormRecordElems) + normOffset], normParams);
             if (2U < pairs) {
                 CrossCoreSetFlag<0x0, PIPE_MTE2>(kPipeQFlags[0]);
             }
@@ -952,13 +827,13 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
                 const uint32_t chunk = 1;
                 const uint32_t slot = chunk & 1U;
                 WaitFlag<HardEvent::MTE3_MTE2>(1U + slot);
-                DataCopy(cUbKnz_[slot], normKGm_[RecordElem(chunk, kNz32Elems) + normOffset], normParams);
+                DataCopy(cUbKnz_[slot], normKGm_[RecordElem(chunk, kNormRecordElems) + normOffset], normParams);
                 SetFlag<HardEvent::MTE2_V>(slot);
             }
             {
                 const uint32_t chunk = 1;
                 const uint32_t slot = chunk & 1U;
-                DataCopy(cUbQnz_[slot], normQGm_[RecordElem(chunk, kNz32Elems) + normOffset], normParams);
+                DataCopy(cUbQnz_[slot], normQGm_[RecordElem(chunk, kNormRecordElems) + normOffset], normParams);
                 SetFlag<HardEvent::MTE2_V>(4U + slot);
             }
         }
@@ -969,8 +844,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
             const uint32_t slot = chunk & 1U;
             WaitFlag<HardEvent::MTE2_V>(slot);
             WaitFlag<HardEvent::MTE3_V>(kPipeKbgRelease);
-            Sparse::ScaleNz32VF<true, true>(cUbKnz_[slot], ubKbg_, ubGateEg_[gateSlot], ubGateBe_[gateSlot],
-                                            sub_ * 16U, 16U, kHalfNzBlkStride);
+            Sparse::ScaleNz32VF(cUbKnz_[slot], ubKbg_, ubGateEg_[gateSlot], kBt + sub_ * 16U);
         }
         // Upload chunk-0 Vb/K/Kbg and consume normalized Q into QExp.
         {
@@ -993,8 +867,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
 
             WaitFlag<HardEvent::MTE2_V>(4U + slot);
             WaitFlag<HardEvent::MTE3_V>(kPipeQexpRelease);
-            Sparse::ScaleNz32VF<false, false>(cUbQnz_[slot], ubQexp_, ubGateEg_[gateSlot], ubGateBe_[gateSlot],
-                                              sub_ * 16U, 16U, kHalfNzBlkStride);
+            Sparse::ScaleNz32VF(cUbQnz_[slot], ubQexp_, ubGateEg_[gateSlot], sub_ * 16U);
             // QExp's Vector read is the Q UB slot's last use.
             SetFlag<HardEvent::V_MTE2>(3U + slot);
             SetFlag<HardEvent::V_MTE3>(0);
@@ -1020,22 +893,6 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
         Sparse::CopyStatePanels32(l1HPipe_[0], ubState_, sub_, 0, kDim / 16);
         CrossCoreSetFlag<0x2, PIPE_MTE3>(kPipeHPairDone);
         CrossCoreSetFlag<0x2, PIPE_MTE3>(kPipeHPairDone);
-        // Prepare chunk-0 decay. Choose the safe reciprocal path from the valid
-        // cumsum range, then read this chunk's actual last energy.
-        {
-            const uint32_t chunk = 0;
-            const uint32_t slot = chunk % 3U;
-            const uint32_t rows = ChunkRows(chunk);
-            pipelineUseDiff_ = !Sparse::GateRatioSafe(ubGateEg_[slot]);
-            pipelineDecay_ = ubGateEg_[slot].GetValue(rows - 1U);
-            // The raw gate is dead after cumsum. Reuse it for the 32 decay factors;
-            // chunk+3 reloads this slot only after both current VNew panels consumed it.
-            if (pipelineUseDiff_) {
-                Sparse::VnewDecayVF<true>(ubGateG_[slot], ubGateEg_[slot]);
-            } else {
-                Sparse::VnewDecayVF<false>(ubGateG_[slot], ubGateEg_[slot]);
-            }
-        }
     }
     for (uint32_t chunk = 0; chunk < maxChunks_; ++chunk) {
         if (chunk < nChunk_) {
@@ -1050,7 +907,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
                     const uint32_t pair = next >> 1U;
                     const uint32_t flag = pair & 1U;
                     const bool returnCredit = slot == 0U && pair + 2U < pairs;
-                    const int64_t offset = RecordElem(next, kNz32Elems) + normOffset;
+                    const int64_t offset = RecordElem(next, kNormRecordElems) + normOffset;
                     WaitFlag<HardEvent::MTE3_MTE2>(1U + slot);
                     if (slot == 0U) {
                         CrossCoreWaitFlag<0x0, PIPE_MTE2>(kPipeKFlags[flag]);
@@ -1076,11 +933,12 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
                     const uint32_t slot = nextGate;
                     WaitFlag<HardEvent::MTE2_V>(7);
                     if (allowNegEigval_ != 0) {
-                        Sparse::BetaSigmoidVF<true>(ubGateBeta_[slot], ubGateBe_[slot]);
+                        Sparse::ConsumerGateVF<true>(ubGateG_[slot], ubGateEg_[slot], ubGateBeta_[slot],
+                                                     ubGateBe_[slot], ubSh_, ChunkRows(next));
                     } else {
-                        Sparse::BetaSigmoidVF<false>(ubGateBeta_[slot], ubGateBe_[slot]);
+                        Sparse::ConsumerGateVF<false>(ubGateG_[slot], ubGateEg_[slot], ubGateBeta_[slot],
+                                                      ubGateBe_[slot], ubSh_, ChunkRows(next));
                     }
-                    Sparse::CumsumExp2VF<false, true>(ubGateG_[slot], ubGateEg_[slot], ubSh_, ChunkRows(next));
                 }
                 // Compute the next chunk's Vb.
                 {
@@ -1099,8 +957,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
                     const uint32_t slot = next & 1U;
                     WaitFlag<HardEvent::MTE2_V>(slot);
                     WaitFlag<HardEvent::MTE3_V>(kPipeKbgRelease);
-                    Sparse::ScaleNz32VF<true, true>(cUbKnz_[slot], ubKbg_, ubGateEg_[gateSlot], ubGateBe_[gateSlot],
-                                                    sub_ * 16U, 16U, kHalfNzBlkStride);
+                    Sparse::ScaleNz32VF(cUbKnz_[slot], ubKbg_, ubGateEg_[gateSlot], kBt + sub_ * 16U);
                 }
             }
             LocalTensor<float> decayNow = ubGateG_[chunk % 3U];
@@ -1170,8 +1027,7 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
 
                 WaitFlag<HardEvent::MTE2_V>(4U + slot);
                 WaitFlag<HardEvent::MTE3_V>(kPipeQexpRelease);
-                Sparse::ScaleNz32VF<false, false>(cUbQnz_[slot], ubQexp_, ubGateEg_[gateSlot], ubGateBe_[gateSlot],
-                                                  sub_ * 16U, 16U, kHalfNzBlkStride);
+                Sparse::ScaleNz32VF(cUbQnz_[slot], ubQexp_, ubGateEg_[gateSlot], sub_ * 16U);
                 SetFlag<HardEvent::V_MTE2>(3U + slot);
                 SetFlag<HardEvent::V_MTE3>(0);
                 WaitFlag<HardEvent::V_MTE3>(0);
@@ -1179,9 +1035,14 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
                 SetFlag<HardEvent::MTE3_V>(kPipeQexpRelease);
                 CrossCoreSetFlag<0x2, PIPE_MTE3>(kPipeQPairDone);
             }
+            // Export the incoming state before either D panel updates it.
+            if constexpr (!kFastInfer) {
+                StoreH(chunk);
+                FlushH();
+            }
             // Apply both D panels and update/upload the recurrent state.
             {
-                const float decay = pipelineDecay_;
+                LocalTensor<float> decay = ubGateEg_[chunk % 3U][ChunkRows(chunk) - 1U];
                 CrossCoreWaitFlag<0x2, PIPE_V>(kPipeDPairDone);
                 Sparse::UpdateStateHalf(ubStateF_, ubState_, ubDF_, decay, 0, hasNext, finalFp32_ != 0);
                 SetFlag<HardEvent::V_MTE3>(1);
@@ -1189,16 +1050,6 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
                     WaitFlag<HardEvent::V_MTE3>(1);
                     Sparse::CopyStatePanels32(l1HPipe_[next & 1U], ubState_, sub_, 0, 4);
                     CrossCoreSetFlag<0x2, PIPE_MTE3>(kPipeHPairDone);
-                    // Prepare the next chunk's decay while the second D panel is pending.
-                    const uint32_t slot = nextGate;
-                    const uint32_t rows = ChunkRows(next);
-                    pipelineUseDiff_ = !Sparse::GateRatioSafe(ubGateEg_[slot]);
-                    pipelineDecay_ = ubGateEg_[slot].GetValue(rows - 1U);
-                    if (pipelineUseDiff_) {
-                        Sparse::VnewDecayVF<true>(ubGateG_[slot], ubGateEg_[slot]);
-                    } else {
-                        Sparse::VnewDecayVF<false>(ubGateG_[slot], ubGateEg_[slot]);
-                    }
                 }
 
                 CrossCoreWaitFlag<0x2, PIPE_V>(kPipeDPairDone);
@@ -1241,6 +1092,8 @@ __aicore__ inline void Kernel<kFastInfer>::RunPipelineConsumerAiv()
         WaitFlag<HardEvent::MTE3_V>(kPipeVbRelease);
         WaitFlag<HardEvent::MTE3_V>(kPipeKbgRelease);
         WaitFlag<HardEvent::MTE3_V>(kPipeQexpRelease);
+        // The BF16 final-state staging buffer aliases the H export tile.
+        DrainExport();
         // Store the final state.
         const int64_t elem = StateElem();
         constexpr uint32_t nElem = 64 * 128;

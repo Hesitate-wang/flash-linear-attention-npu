@@ -94,10 +94,9 @@ __aicore__ inline void CopyPaddedNz32ToL1(LocalTensor<bfloat16_t> l1, LocalTenso
     DataCopy(l1, nz, DataCopyParams(nFrac, static_cast<uint16_t>(kBt), 1, 0));
 }
 
-// Keep the record pitch for host compatibility. Each AIV reads one contiguous
-// half from GM and restores the one-block bank pad between UB panels.
+// Each AIV reads one contiguous GM half and restores the bank pad between UB panels.
 constexpr uint32_t kNormHalfElems = 16 * kDim;
-static_assert(2 * kNormHalfElems <= kNz32Elems);
+static_assert(2 * kNormHalfElems == kNormRecordElems);
 static_assert(kHalfNzBlkStride == 17 && kNzBlkStride == 33);
 
 __aicore__ inline void StoreNormHalves(GlobalTensor<bfloat16_t> gm, LocalTensor<bfloat16_t> nz)
@@ -454,27 +453,19 @@ __aicore__ inline void L2NormNzExportVF(LocalTensor<bfloat16_t> &x, LocalTensor<
 #undef GDN32_L2_REDUCE
 
 template <bool ScaleByTwo>
-__aicore__ inline void BetaSigmoidVF(LocalTensor<bfloat16_t> &beta, LocalTensor<float> &betaOut)
+__aicore__ inline void BetaSigmoidReg(RegTensor<float> &x, __ubuf__ bfloat16_t *src, MaskReg &preg)
 {
-    __ubuf__ bfloat16_t *src = (__ubuf__ bfloat16_t *)beta.GetPhyAddr();
-    __ubuf__ float *dst = (__ubuf__ float *)betaOut.GetPhyAddr();
-    __VEC_SCOPE__
-    {
-        uint32_t n = static_cast<uint32_t>(kBt);
-        MaskReg preg = UpdateMask<float>(n);
-        RegTensor<float> x, e, one, den;
-        RegTensor<bfloat16_t> raw;
-        LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(raw, src);
-        Cast<float, bfloat16_t, kCastB162B32>(x, raw, preg);
-        Muls(x, x, -1.0f, preg);
-        Exp(e, x, preg);
-        Duplicate(one, 1.0f, preg);
-        Add(den, one, e, preg);
-        Div(x, one, den, preg);
-        if constexpr (ScaleByTwo) {
-            Muls(x, x, 2.0f, preg);
-        }
-        StoreAlign(dst, x, preg);
+    RegTensor<float> e, one, den;
+    RegTensor<bfloat16_t> raw;
+    LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(raw, src);
+    Cast<float, bfloat16_t, kCastB162B32>(x, raw, preg);
+    Muls(x, x, -1.0f, preg);
+    Exp(e, x, preg);
+    Duplicate(one, 1.0f, preg);
+    Add(den, one, e, preg);
+    Div(x, one, den, preg);
+    if constexpr (ScaleByTwo) {
+        Muls(x, x, 2.0f, preg);
     }
 }
 
@@ -525,63 +516,57 @@ constexpr float kPrefixSafe = 80.0f;
 constexpr uint32_t kEgPrefix = 64;
 constexpr uint32_t kEgUnsafe = 96;
 
-// Consumer uses the same slot tail for valid prefix extrema until decay selection.
-constexpr uint32_t kEgMin = 96;
-constexpr uint32_t kEgMax = 97;
-
-template <bool kKeepG, bool kConsumer = false>
-__aicore__ inline void CumsumExp2VF(LocalTensor<float> &g, LocalTensor<float> &eg,
-                                    LocalTensor<uint32_t> &shiftIdx, uint32_t rows = kBt)
+__aicore__ inline void ScanGateReg(RegTensor<float> &v, __ubuf__ float *gAddr,
+                                   __ubuf__ uint32_t *shAddr, MaskReg &pregN)
 {
+    MaskReg pregAll = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> zero, shifted;
+    RegTensor<uint32_t> ix;
+    Duplicate(zero, 0.0f, pregAll);
+    LoadAlign(v, gAddr);
+    Select(v, v, zero, pregN);
+    for (uint16_t s = 0; s < 5; ++s) {
+        LoadAlign(ix, shAddr + static_cast<uint32_t>(s) * 64);
+        Gather(shifted, v, ix);
+        uint32_t cLo = 1U << s;
+        MaskReg pregLo = UpdateMask<float>(cLo);
+        MaskReg pregRange;
+        Xor(pregRange, pregN, pregLo, pregAll);
+        Add<float, MaskMergeMode::MERGING>(v, v, shifted, pregRange);
+    }
+}
+
+template <bool ScaleByTwo, bool kKeepG>
+__aicore__ inline void ProducerGateVF(LocalTensor<float> &g, LocalTensor<float> &eg,
+                                      LocalTensor<bfloat16_t> &beta, LocalTensor<float> &betaOut,
+                                      LocalTensor<uint32_t> &shiftIdx)
+{
+    auto *betaAddr = reinterpret_cast<__ubuf__ bfloat16_t *>(beta.GetPhyAddr());
+    auto *beAddr = reinterpret_cast<__ubuf__ float *>(betaOut.GetPhyAddr());
     __ubuf__ float *gAddr = (__ubuf__ float *)g.GetPhyAddr();
     __ubuf__ float *egAddr = (__ubuf__ float *)eg.GetPhyAddr();
     __ubuf__ uint32_t *shAddr = (__ubuf__ uint32_t *)shiftIdx.GetPhyAddr();
     __VEC_SCOPE__
     {
-        MaskReg pregAll = CreateMask<float, MaskPattern::ALL>();
-        RegTensor<float> v, zero, shifted;
-        RegTensor<uint32_t> ix;
-        Duplicate(zero, 0.0f, pregAll);
-        LoadAlign(v, gAddr);
-        uint32_t n = static_cast<uint32_t>(kBt);
-        MaskReg pregN = UpdateMask<float>(n);
-        Select(v, v, zero, pregN);
-        for (uint16_t s = 0; s < 5; ++s) {
-            LoadAlign(ix, shAddr + static_cast<uint32_t>(s) * 64);
-            Gather(shifted, v, ix);
-            uint32_t cLo = 1U << s;
-            uint32_t cHi = static_cast<uint32_t>(kBt);
-            MaskReg pregLo = UpdateMask<float>(cLo);
-            MaskReg pregHi = UpdateMask<float>(cHi);
-            MaskReg pregRange;
-            Xor(pregRange, pregHi, pregLo, pregAll);
-            Add<float, MaskMergeMode::MERGING>(v, v, shifted, pregRange);
-        }
-        if constexpr (kConsumer) {
-            // Padded scan lanes can round differently from the last valid prefix.
-            MaskReg valid = UpdateMask<float>(rows);
-            MaskReg scalar = CreateMask<float, MaskPattern::VL1>();
-            RegTensor<float> lo, hi;
-            Reduce<Reg::ReduceType::MIN>(lo, v, valid);
-            Reduce<Reg::ReduceType::MAX>(hi, v, valid);
-            StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(egAddr + kEgMin, lo, scalar);
-            StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(egAddr + kEgMax, hi, scalar);
-        } else {
-            // Count lanes outside [-80, 80]. Zero keeps the multiply. The compares
-            // sit in front of Exp so they overlap that latency.
-            MaskReg tooLo, tooHi, bad;
-            CompareScalar<float, CMPMODE::LT>(tooLo, v, -kPrefixSafe, pregN);
-            CompareScalar<float, CMPMODE::GT>(tooHi, v, kPrefixSafe, pregN);
-            Or(bad, tooLo, tooHi, pregN);
-            RegTensor<float> mark, zeroF;
-            Duplicate(zeroF, 0.0f, pregN);
-            Duplicate(mark, 1.0f, pregN);
-            Select(mark, mark, zeroF, bad);
-            RegTensor<float> unsafe;
-            Reduce<AscendC::Reg::ReduceType::SUM>(unsafe, mark, pregN);
-            MaskReg lane0 = CreateMask<float, MaskPattern::VL1>();
-            StoreAlign(egAddr + kEgUnsafe, unsafe, lane0);
-        }
+        MaskReg pregN = CreateMask<float, MaskPattern::VL32>();
+        RegTensor<float> v, be;
+        BetaSigmoidReg<ScaleByTwo>(be, betaAddr, pregN);
+        StoreAlign(beAddr, be, pregN);
+        ScanGateReg(v, gAddr, shAddr, pregN);
+        // Count lanes outside [-80, 80]. Zero keeps the multiply. The compares
+        // sit in front of Exp so they overlap that latency.
+        MaskReg tooLo, tooHi, bad;
+        CompareScalar<float, CMPMODE::LT>(tooLo, v, -kPrefixSafe, pregN);
+        CompareScalar<float, CMPMODE::GT>(tooHi, v, kPrefixSafe, pregN);
+        Or(bad, tooLo, tooHi, pregN);
+        RegTensor<float> mark, zeroF;
+        Duplicate(zeroF, 0.0f, pregN);
+        Duplicate(mark, 1.0f, pregN);
+        Select(mark, mark, zeroF, bad);
+        RegTensor<float> unsafe;
+        Reduce<AscendC::Reg::ReduceType::SUM>(unsafe, mark, pregN);
+        MaskReg lane0 = CreateMask<float, MaskPattern::VL1>();
+        StoreAlign(egAddr + kEgUnsafe, unsafe, lane0);
         StoreAlign(egAddr + kEgPrefix, v, pregN);
         // Natural chunk-local cumsum stays in g only when g_cumsum is exported.
         if constexpr (kKeepG) {
@@ -632,37 +617,28 @@ __aicore__ inline void ScaleRowsVF(LocalTensor<bfloat16_t> &x, LocalTensor<float
     }
 }
 
-// Consumer scaling of an exchanged normalized NZ tile. QExp uses only eg;
-// negative Kbg additionally multiplies beta. Both share the padded-NZ access.
-template <bool kWithBeta, bool kNegate>
-__aicore__ inline void ScaleNz32VF(LocalTensor<bfloat16_t> &src, LocalTensor<bfloat16_t> &dst, LocalTensor<float> &eg,
-                                   LocalTensor<float> &beta, uint32_t gateBase = 0, uint32_t nRows = kBt,
-                                   uint32_t nzStride = kNzBlkStride)
+// Each AIV scales its 16 rows with the precomputed Q or K factors.
+__aicore__ inline void ScaleNz32VF(LocalTensor<bfloat16_t> &src, LocalTensor<bfloat16_t> &dst,
+                                   LocalTensor<float> &eg, uint32_t gateBase)
 {
+    constexpr uint32_t nRows = kBt / 2;
+    constexpr uint32_t nzStride = kHalfNzBlkStride;
     __ubuf__ bfloat16_t *srcAddr = (__ubuf__ bfloat16_t *)src.GetPhyAddr();
     __ubuf__ bfloat16_t *dstAddr = (__ubuf__ bfloat16_t *)dst.GetPhyAddr();
     __ubuf__ float *eAddr = (__ubuf__ float *)eg.GetPhyAddr();
-    __ubuf__ float *bAddr = (__ubuf__ float *)beta.GetPhyAddr();
     __VEC_SCOPE__
     {
         MaskReg all = CreateMask<float, MaskPattern::ALL>();
         MaskReg m16 = CreateMask<uint16_t, MaskPattern::ALL>();
         uint32_t n128 = 128;
         MaskReg m128 = UpdateMask<bfloat16_t>(n128);
-        RegTensor<float> even, odd, scale, be;
+        RegTensor<float> even, odd, scale;
         RegTensor<bfloat16_t> raw;
         for (uint16_t row = 0; row < static_cast<uint16_t>(nRows); ++row) {
             LoadAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(raw, srcAddr + row * 16, nzStride, m128);
             Cast<float, bfloat16_t, kCastB162B32>(even, raw, m16);
             Cast<float, bfloat16_t, kCastB162B32Hi>(odd, raw, m16);
             LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, eAddr + gateBase + row);
-            if constexpr (kWithBeta) {
-                LoadAlign<float, LoadDist::DIST_BRC_B32>(be, bAddr + gateBase + row);
-                Mul(scale, scale, be, all);
-            }
-            if constexpr (kNegate) {
-                Muls(scale, scale, -1.0f, all);
-            }
             Mul(even, even, scale, all);
             Mul(odd, odd, scale, all);
             StoreNzEvenOdd(dstAddr, row, even, odd, m16, m128, nzStride);
@@ -865,16 +841,6 @@ __aicore__ inline void Solve32VF(__ubuf__ float *lBase, __ubuf__ float *xAddr, _
 #undef GDN32_SOLVE32_XT
 #undef GDN32_SOLVE32_LOC
 
-// Consume the extrema produced by the same gate generation as lastEnergy.
-__aicore__ inline bool GateRatioSafe(LocalTensor<float> &eg)
-{
-    SetFlag<HardEvent::V_S>(0);
-    WaitFlag<HardEvent::V_S>(0);
-    const float lo = eg.GetValue(kEgMin);
-    const float hi = eg.GetValue(kEgMax);
-    return lo >= -kPrefixSafe && hi <= kPrefixSafe && hi - lo <= kPrefixSafe;
-}
-
 // Precomputed full gate-ratio matrix used by the chunk64-style Producer.
 // Inverse and QKMask consume the same immutable ratio tile in their own phase.
 template <bool kUseDiff>
@@ -1004,29 +970,60 @@ __aicore__ inline void StoreBf16Nz64(__ubuf__ bfloat16_t *nz, uint32_t row, RegT
 }
 
 // chunk64 PrepareRightDecay + DecayVF, specialized to the chunk32 EG layout.
-// Compute all 32 rows once per chunk; both VNew column panels reuse the result.
-template <bool kUseDiff>
-__aicore__ inline void VnewDecayVF(LocalTensor<float> &decay, LocalTensor<float> &eg)
+// Consumer gate slot: eg holds the Q and K scales in consecutive 32-row
+// vectors. Vb uses betaOut and both VNew panels reuse g after the scan.
+template <bool ScaleByTwo>
+__aicore__ inline void ConsumerGateVF(LocalTensor<float> &g, LocalTensor<float> &eg,
+                                       LocalTensor<bfloat16_t> &beta, LocalTensor<float> &betaOut,
+                                       LocalTensor<uint32_t> &shiftIdx, uint32_t rows)
 {
-    __ubuf__ float *dAddr = reinterpret_cast<__ubuf__ float *>(decay.GetPhyAddr());
-    __ubuf__ float *eAddr = reinterpret_cast<__ubuf__ float *>(eg.GetPhyAddr());
+    auto *gAddr = reinterpret_cast<__ubuf__ float *>(g.GetPhyAddr());
+    auto *egAddr = reinterpret_cast<__ubuf__ float *>(eg.GetPhyAddr());
+    auto *betaAddr = reinterpret_cast<__ubuf__ bfloat16_t *>(beta.GetPhyAddr());
+    auto *beAddr = reinterpret_cast<__ubuf__ float *>(betaOut.GetPhyAddr());
+    auto *shAddr = reinterpret_cast<__ubuf__ uint32_t *>(shiftIdx.GetPhyAddr());
     __VEC_SCOPE__
     {
-        uint32_t n32 = kBt;
-        MaskReg lanes = UpdateMask<float>(n32);
-        RegTensor<float> last, values, scale;
-        if constexpr (kUseDiff) {
-            RegTensor<float> diff;
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(last, eAddr + kEgPrefix + (kBt - 1));
-            LoadAlign(values, eAddr + kEgPrefix);
-            Sub(diff, last, values, lanes);
-            Exp(scale, diff, lanes);
-        } else {
-            LoadAlign<float, LoadDist::DIST_BRC_B32>(last, eAddr + (kBt - 1));
-            LoadAlign(values, eAddr + 32);
-            Mul(scale, last, values, lanes);
-        }
-        StoreAlign(dAddr, scale, lanes);
+        MaskReg lanes = CreateMask<float, MaskPattern::VL32>();
+        RegTensor<float> be, prefix, energy, kScale;
+        BetaSigmoidReg<ScaleByTwo>(be, betaAddr, lanes);
+        ScanGateReg(prefix, gAddr, shAddr, lanes);
+        Exp(energy, prefix, lanes);
+        Mul(kScale, energy, be, lanes);
+        Muls(kScale, kScale, -1.0f, lanes);
+        StoreAlign(beAddr, be, lanes);
+        StoreAlign(egAddr, energy, lanes);
+        StoreAlign(egAddr + kBt, kScale, lanes);
+
+        // Preserve the valid-row range test, excluding padded scan lanes.
+        MaskReg valid = UpdateMask<float>(rows);
+        RegTensor<float> minVal, maxVal, lo, hi, span;
+        Reduce<Reg::ReduceType::MIN>(minVal, prefix, valid);
+        Reduce<Reg::ReduceType::MAX>(maxVal, prefix, valid);
+        RegTensor<uint32_t> index;
+        Duplicate(index, 0U, lanes);
+        Gather(lo, minVal, index);
+        Gather(hi, maxVal, index);
+        Sub(span, hi, lo, lanes);
+        MaskReg loOk, hiOk, spanOk, rangeOk, safe;
+        CompareScalar<float, CMPMODE::GE>(loOk, lo, -kPrefixSafe, lanes);
+        CompareScalar<float, CMPMODE::LE>(hiOk, hi, kPrefixSafe, lanes);
+        CompareScalar<float, CMPMODE::LE>(spanOk, span, kPrefixSafe, lanes);
+        And(rangeOk, loOk, hiOk, lanes);
+        And(safe, rangeOk, spanOk, lanes);
+
+        // VNew uses the padded scan endpoint. StateAdd reads energy[rows-1].
+        RegTensor<float> last, diff, one, inverse, ratio;
+        Duplicate(index, static_cast<uint32_t>(kBt - 1), lanes);
+        Gather(last, prefix, index);
+        Sub(diff, last, prefix, lanes);
+        Exp(diff, diff, lanes);
+        Duplicate(one, 1.0f, lanes);
+        Div(inverse, one, energy, lanes);
+        Gather(last, energy, index);
+        Mul(ratio, last, inverse, lanes);
+        Select(ratio, ratio, diff, safe);
+        StoreAlign(gAddr, ratio, lanes);
     }
 }
 
@@ -1070,16 +1067,17 @@ enum class StateWrite { Both, Fp32, Bf16 };
 
 template <StateWrite kWrite>
 __aicore__ inline void SaxpyStateVF(LocalTensor<float> state, LocalTensor<bfloat16_t> stateB,
-                                    LocalTensor<float> d, float decay, uint16_t i0)
+                                    LocalTensor<float> d, LocalTensor<float> decay, uint16_t i0)
 {
     __ubuf__ float *sAddr = (__ubuf__ float *)state.GetPhyAddr();
     __ubuf__ bfloat16_t *bAddr = (__ubuf__ bfloat16_t *)stateB.GetPhyAddr();
     __ubuf__ float *dAddr = (__ubuf__ float *)d.GetPhyAddr();
+    __ubuf__ float *decayAddr = reinterpret_cast<__ubuf__ float *>(decay.GetPhyAddr());
     __VEC_SCOPE__
     {
         MaskReg preg = CreateMask<float, MaskPattern::ALL>();
         RegTensor<float> dec;
-        Duplicate(dec, decay, preg);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(dec, decayAddr);
         for (uint16_t i = 0; i < 8; ++i) {
             const uint32_t off = (static_cast<uint32_t>(i0) + i) * 512;
             RegTensor<float> e0, o0, e1, o1, e2, o2, e3, o3, f, g;
@@ -1131,7 +1129,7 @@ __aicore__ inline void SaxpyStateVF(LocalTensor<float> state, LocalTensor<bfloat
 }
 
 __aicore__ inline void UpdateStateHalf(LocalTensor<float> state, LocalTensor<bfloat16_t> stateB,
-                                       LocalTensor<float> d, float decay, uint16_t i0, bool hasNext, bool finalFp32)
+                                       LocalTensor<float> d, LocalTensor<float> decay, uint16_t i0, bool hasNext, bool finalFp32)
 {
     if (hasNext) {
         SaxpyStateVF<StateWrite::Both>(state, stateB, d, decay, i0);

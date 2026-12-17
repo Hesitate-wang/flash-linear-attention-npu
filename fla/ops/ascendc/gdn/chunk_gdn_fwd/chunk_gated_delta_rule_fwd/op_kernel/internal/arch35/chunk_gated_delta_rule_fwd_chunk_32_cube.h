@@ -25,7 +25,7 @@ __aicore__ inline void LoadL1ToL0A(LocalTensor<bfloat16_t> l1A, LocalTensor<bflo
     loadA.kStartPosition = 0;
     loadA.sid = 0;
     loadA.mStep = transposeA ? aKFracs : mFracs;
-    loadA.kStep = mFracs;
+    loadA.kStep = transposeA ? mFracs : aKFracs;
     loadA.srcStride = loadA.mStep;
     loadA.dstStride = mFracs;
     loadA.ifTranspose = transposeA;
@@ -167,16 +167,14 @@ __aicore__ inline void FixpipeHalfFp32UbNz(LocalTensor<float> ub, LocalTensor<fl
 {
     AscendC::FixpipeParamsArch3510<AscendC::CO2Layout::NZ> p;
     p.nSize = static_cast<uint16_t>(n);
-    p.mSize = static_cast<uint16_t>(m / 2);
+    p.mSize = static_cast<uint16_t>(m);
     p.srcStride = static_cast<uint16_t>(m);
     p.dstStride = static_cast<uint32_t>(m / 2) * 16;
     p.quantPre = QuantMode_t::NoQuant;
-    p.dualDstCtl = 0;
+    p.dualDstCtl = 1; // Split M across the two AIVs in one FP32 transfer.
     p.subBlockId = false;
     p.isChannelSplit = false;
     AscendC::Fixpipe<float, float, kFixUbNz>(ub, l0C, p);
-    p.subBlockId = true;
-    AscendC::Fixpipe<float, float, kFixUbNz>(ub, l0C[(m / 2) * 16], p);
 }
 
 constexpr AscendC::FixpipeConfig kFixNzL1 = {AscendC::CO2Layout::NZ, false};
@@ -235,19 +233,17 @@ __aicore__ inline void FixpipeHalfFp32(LocalTensor<float> ub, LocalTensor<float>
 {
     FixpipeParamsArch3510<CO2Layout::ROW_MAJOR> p;
     p.nSize = static_cast<uint16_t>(n);
-    p.mSize = static_cast<uint16_t>(m / 2);
+    p.mSize = static_cast<uint16_t>(m);
     p.srcStride = static_cast<uint16_t>(m);
     p.dstStride = dstStride == 0 ? static_cast<uint32_t>(n) : dstStride;
     p.quantPre = QuantMode_t::NoQuant;
-    p.dualDstCtl = 0;
+    p.dualDstCtl = 1; // Split M across the two AIVs in one FP32 transfer.
     p.isChannelSplit = false;
     p.params.ndNum = 1;
     p.params.srcNdStride = 0;
     p.params.dstNdStride = 0;
     p.subBlockId = false;
     Fixpipe<float, float, kFixUbNz2Nd>(ub, l0C, p);
-    p.subBlockId = true;
-    Fixpipe<float, float, kFixUbNz2Nd>(ub, l0C[16 * 16], p);
 }
 
 } // namespace GdnFwd32::Sparse

@@ -137,7 +137,7 @@ public:
             recordBase_ = hChunkBase_;
             GM_ADDR user = GetUserWorkspace(workspace);
             const uint64_t records = static_cast<uint64_t>(totalChunks_) * valueHeadNum_;
-            const uint64_t normalizedBytes = records * kNz32Pitch;
+            const uint64_t normalizedBytes = records * kNormRecordElems * sizeof(bfloat16_t);
             normQGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(user));
             normKGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(user + normalizedBytes));
             tGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(user + 2ULL * normalizedBytes));
@@ -1844,6 +1844,7 @@ private:
         WaitFlag<HardEvent::FIX_M>(1);
     }
 
+    __aicore__ inline void PrepareProducerChunk(uint32_t chunk);
     __aicore__ inline void RunPipelineProducerAiv();
 
     __aicore__ inline void RunPipelineProducerAic();
@@ -1950,8 +1951,6 @@ private:
     uint32_t maxChunks_ = 0;
     uint32_t recordBase_ = 0;
     bool isProducer_ = false;
-    float pipelineDecay_ = 0.f;
-    bool pipelineUseDiff_ = false;
     LocalTensor<float> ubOfp32_;
     float scale_ = 1.f;
     bool hasWork_ = false;

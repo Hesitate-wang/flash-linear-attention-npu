@@ -64,6 +64,27 @@ bool IsShape(const gert::StorageShape *shape, std::initializer_list<int64_t> dim
     return matches(shape->GetStorageShape()) || matches(shape->GetOriginShape());
 }
 
+// All sparse chains share the same synchronization rounds, including empty sequences.
+int64_t LongestPackedSequence(const gert::Tensor *tensor, uint32_t seqNum, int64_t tokens)
+{
+    if (tensor == nullptr || !gert::TensorPlacementUtils::IsOnHost(tensor->GetPlacement()) ||
+        tensor->GetSize() < (static_cast<size_t>(seqNum) + 1) * sizeof(int64_t)) {
+        return tokens;
+    }
+    const auto *cu = tensor->GetData<int64_t>();
+    if (cu == nullptr || cu[0] != 0 || cu[seqNum] != tokens) {
+        return tokens;
+    }
+    int64_t longest = 0;
+    for (uint32_t i = 0; i < seqNum; ++i) {
+        if (cu[i + 1] < cu[i] || cu[i + 1] > tokens) {
+            return tokens;
+        }
+        longest = std::max(longest, cu[i + 1] - cu[i]);
+    }
+    return longest;
+}
+
 } // namespace
 
 ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *context)
@@ -331,11 +352,16 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     tiling->totalChunks = static_cast<uint32_t>(totalChunks);
     tiling->maxChunks = static_cast<uint32_t>(chunksPerBatch);
     if (pipeline) {
-        // Q/K keep the 8448-byte padded-NZ UB representation. T/APrime are
-        // independent 32x32 BF16 ND tiles. Unique records need no GM free flag.
-        constexpr uint64_t kPaddedNzBytes = 8448ULL;
+        if (seqNum > 1U) {
+            const int64_t longest = LongestPackedSequence(
+                context->GetOptionalInputTensor(INPUT_CU_SEQLENS), seqNum, tokens);
+            tiling->maxChunks = static_cast<uint32_t>((longest + CHUNK_SIZE - 1) / CHUNK_SIZE);
+        }
+
+        // Q/K records contain two contiguous 16-row halves. Padding exists only in UB.
+        constexpr uint64_t kNormBytes = CHUNK_SIZE * HEAD_DIM * sizeof(uint16_t);
         constexpr uint64_t kMatrixBytes = CHUNK_SIZE * CHUNK_SIZE * sizeof(uint16_t);
-        constexpr uint64_t kRecordBytes = 2ULL * kPaddedNzBytes + 2ULL * kMatrixBytes;
+        constexpr uint64_t kRecordBytes = 2ULL * kNormBytes + 2ULL * kMatrixBytes;
         const uint64_t records = totalChunks * static_cast<uint64_t>(valueHeads);
         if (records > (UINT64_MAX - workspaceBytes) / kRecordBytes) {
             OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(

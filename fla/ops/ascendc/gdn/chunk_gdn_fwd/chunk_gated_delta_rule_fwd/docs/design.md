@@ -251,22 +251,22 @@ The chunk32 Producer/Consumer route follows the file organization of `gdn_fwd_ch
 
 This route changes no public interface, CPU golden, numerical formula or output ownership. For fixed length, `chainCount=B*Hv`; for packed input, `chainCount=sequenceCount*Hv`. When `chainCount<=AIC/2`, host launches exactly `2*chainCount` MIX groups. Group `2*i` is the Producer and group `2*i+1` is the Consumer of chain `i=(sequence,hv)`. Other shapes retain the upstream grid-stride single-group implementation, including the `00e7284e` packed-task mapping.
 
-`maxChunks=ceil(T/32)` is the common synchronization round bound and `totalChunks` is the packed sum of per-sequence chunk counts. Empty sequences remain real Consumer chains and are not compacted out of `taskCount`: they join normal cross-core generations but skip actual KKT/inverse/H/O computation, while Consumer AIV writes their initial or zero final state. Both roles iterate all global generations for short and empty chains. Existing fast/general templates, export bits, GVA mapping, `egUseDiff_`, stateVFirst and H-export lifetime rules remain active.
+All chains use a common synchronization bound. For packed input with valid host-readable `cu_seqlens`, `maxChunks=ceil(max(sequence_lengths)/32)`. Fixed-length inputs and unavailable or invalid offsets retain `ceil(T/32)`. Workspace allocation still uses `totalChunks`, the sum of per-sequence chunk counts. Empty sequences remain real Consumer chains and are not compacted out of `taskCount`: they join normal cross-core generations but skip actual KKT/inverse/H/O computation, while Consumer AIV writes their initial or zero final state. Both roles iterate all global generations for short and empty chains. Existing fast/general templates, export bits, GVA mapping, `egUseDiff_`, stateVFirst and H-export lifetime rules remain active.
 
 ### 3.2 Stage and workspace layout
 
 | Stage | Group / unit | Operation | Result |
 | --- | --- | --- | --- |
-| P0 | Producer parity-owner AIV | Raw Q/K/gate/beta load, L2 normalization and public L2/gate/beta exports | Padded normalized K/Q NZ in local L1 and GM |
+| P0 | Producer parity-owner AIV | Load Q/K/gate/beta, normalize K/Q, compute gate ratios and export optional L2/gate/beta outputs | Padded K/Q in L1, compact K/Q in GM and ratios in UB |
 | P1 | Producer AIC | `KKT=K@K^T`, `QKT=Q@K^T`; BF16 inputs and FP32 accumulation | FP32 KKT/QK in owner AIV UB |
-| P2 | Producer owner AIV | Safe gate-ratio selection, 32x32 inverse, causal mask and public A export | BF16 T/APrime GM records |
+| P2 | Producer owner AIV | Apply gate ratios, compute the 32x32 inverse, causal mask and public A export | BF16 T/APrime GM records |
 | C0 | Consumer both AIVs, each owning 16 rows | Load normalized K/Q and raw V/gate/beta; recompute sigmoid/cumsum and derive Kbg/QExp/Vb | Consumer-local L1 operands assembled from two half-row uploads |
 | C1 | Consumer AIC + both AIV | `U=T@Vb`, `W=T@Kbg`, `VNew=U+W@H` | VNew/VNewG and recurrent state |
 | C2 | Consumer AIC + both AIV | `O=APrime@VNew+QExp@H`, `D=K^T@VNewG` | Public O/H/final state |
 
-Producer and Consumer retain the existing UB/L1/L0 absolute maps. The pipeline adds only GM workspace; public A remains optional and is never used as the T exchange buffer. Each normalized Q/K GM record retains its 8448-byte pitch. Producer MTE3 gathers rows 0–15 and 16–31 from the eight padded NZ panels into consecutive 4096-byte halves, leaving the final 256 bytes unused. Each Consumer AIV reads its own half with zero GM stride between bursts and inserts one 32-byte UB pad per 512-byte panel. Producer UB and L1 keep their original layouts.
+Producer and Consumer retain the existing UB/L1/L0 absolute maps. The pipeline adds only GM workspace; public A remains optional and is never used as the T exchange buffer. Each normalized Q/K GM record occupies 8192 bytes. Producer MTE3 gathers rows 0–15 and 16–31 from the eight padded NZ panels into consecutive 4096-byte halves. Each Consumer AIV reads its own half with zero GM stride between bursts and inserts one 32-byte UB pad per 512-byte panel. Producer UB and L1 keep their original layouts.
 
-With `R=totalChunks*Hv`, byte regions are `[0,8448R)` for Q, `[8448R,16896R)` for K, `[16896R,18944R)` for T and `[18944R,20992R)` for APrime. T remains an ND record converted during GM-to-L1; APrime is a complete tight-NZ record written and read contiguously, matching chunk64's exchange model. Public A retains its existing ND semantics. Records are chunk-major and head-second; varlen uses the same packed chunk prefix as H export. Every record has one producer and one consumer, so no GM overwrite acknowledgement is needed. Only flag-generation credits and Consumer L1 slots require release tracking.
+With `R=totalChunks*Hv`, byte regions are `[0,8192R)` for Q, `[8192R,16384R)` for K, `[16384R,18432R)` for T and `[18432R,20480R)` for APrime. T remains an ND record converted during GM-to-L1; APrime is a complete tight-NZ record written and read contiguously, matching chunk64's exchange model. Public A retains its existing ND semantics. Records are chunk-major and head-second; varlen uses the same packed chunk prefix as H export. Every record has one producer and one consumer, so no GM overwrite acknowledgement is needed. Only flag-generation credits and Consumer L1 slots require release tracking.
 
 Producer follows the chunk64 role architecture with chunk32-sized storage. Raw K/Q and normalized K/Q use pair-parity double buffers. Each normalized slot reserves the full 8448-byte padded-NZ pitch, not the 8192-byte tight payload; static address assertions keep the two K slots, two Q slots and KKT storage disjoint. Three gate slots hold G/energy/beta/rstd, and two full FP32 ratio tiles are precomputed during preprocess. Normalized K UB aliases the inverse L tile and normalized Q UB aliases X; an input MTE3 release is consumed before that alias changes phase. T/APrime use two independent output slots, each with an MTE3 output release consumed two pairs later or at the chain tail. Six dedicated 8 KiB L1 K/Q slots indexed by `((chunk>>1)%3)*2+(chunk&1)` protect three pair generations and both lanes; the current-generation KKT/QK waits provide their reuse credit.
 
@@ -301,16 +301,18 @@ There is no Consumer O-store acknowledgement. As in chunk64, `kFlagV(i+1)` is se
 
 Consumer uses the existing `WaitHForWH`, H-export and `DrainExport` behavior. Producer writes hats/rstd/g_cumsum/beta_eff/A; Consumer writes O/H/final_state. Consumer Kbg/QExp are computed from BF16 normalized records, adding one BF16 rounding relative to the original register-local scaling. All other formulas and FP32 state accumulation order are unchanged.
 
-Producer public-export synchronization keeps immediate drains after K-hat (the following Q export VF rewrites the shared rstd slot), gate and Q-hat stores. Public A needs no drain: its MTE3 read precedes the slot's T/APrime output release, which the pair+2 Cast already waits.
+The Producer publishes K first so the AIC can start KKT. A single VF computes beta sigmoid, the gate prefix sum and the range flag. The Producer signals V_S, normalizes and publishes Q, then waits on V_S before reading the flag. This lets QKT start independently of the ratio calculation. Prefixes outside [-80, 80] use the exponential of differences. Other prefixes use the product of exponentials and reciprocals.
+
+The Producer drains optional K-hat, Q-hat and gate exports immediately. K-hat must finish before Q normalization reuses the shared rstd slot. Public A needs no drain: its MTE3 read precedes the slot's T/APrime output release, which the pair+2 Cast already waits.
 
 ### 3.4 Schedule
 
 ```text
 Producer AIV lane s:
-  prologue: Load(s) -> PrepareK/Gate/Q(s), including ratio(s) and K/Q publication
+  prologue: Load(s) -> PrepareProducerChunk(s) [publish K -> gate VF -> publish Q -> ratios]
             -> Load(s+2)
   for c=s; c<localChunks; c+=2:
-    PrepareK/Gate/Q(c+2) in the opposite input/ratio slot
+    PrepareProducerChunk(c+2) in the opposite input/ratio slot
     Load(c+4)
     wait local KKT(c) and the current normalized-input release
     build L from KKT/beta/ratio(c), solve X in the aliased normalized UB
@@ -330,22 +332,22 @@ Producer AIC:
 
 Consumer AIV, identical on both lanes except for the 16-row half:
   prologue: prime the Vb/Kbg/QExp UB releases, issue gate/V(0),
-            preprocess gate(0), issue the initial-state GM read (MTE2 event 2),
+            preprocess gate and decay(0), issue the initial-state GM read (MTE2 event 2),
             issue gate/V(1) when present, compute Vb(0), preload normalized
             Q/K(0/1), compute Kbg(0), upload Vb/K/Kbg(0) -> kFlagQk,
             compute/upload QExp(0) -> kFlagQ, convert the initial state,
-            upload H -> kFlagH0/kFlagH, prepare decay(0)
+            upload H -> kFlagH0/kFlagH
   for i=0..maxChunks-1:
     for 2 <= i+1 < nChunk: queue K(i+1) then Q(i+1) on MTE2
       wait for each slot release and join each publication on even indices
       signal K ready before waiting for Q
-    preprocess gate/beta(i+1)
+    preprocess gate/beta and decay(i+1)
     compute Vb(i+1) and Kbg(i+1)
     wait P0 -> VNew-decay columns 0..63 -> publish V half 0
     wait P1 -> VNew-decay columns 64..127 -> publish V half 1
     issue gate(i+2) and V(i+2)
     upload Vb/K/Kbg and compute/upload QExp(i+1)
-    wait D0 -> StateAdd columns 0..63 -> upload S half 0 and prepare decay(i+1)
+    wait D0 -> StateAdd columns 0..63 -> upload S half 0
     wait D1 -> StateAdd columns 64..127 -> upload S half 1
     wait O -> UB2GM O(i), with no store acknowledgement
   an empty chain writes initial/zero state; drain exports and write final state
@@ -365,7 +367,12 @@ FP32 UB VNew, computes VNewG in FP32, converts only that Cube operand to BF16,
 and uploads VNewG/Right to L1. D likewise Fixpipes its two state-column panels
 as FP32 NZ UB, each panel split by rows between the AIVs; StateAdd reads FP32 D
 directly without a BF16 round trip. The FP32 state and BF16 H mirror remain
-separate. The next decay is prepared between the two StateAdd halves. Its safe/diff selection follows chunk64 `GateRatioSafe`: reduce min/max over only the valid cumsum rows, reject absolute values or a max/min span beyond 80, and read lastEnergy at `rows-1`; the pipeline does not use the legacy `DecayOf()` helper.
+separate. Each FP32 VNew or D panel uses a single Fixpipe transfer that
+splits the rows across both AIVs. The Consumer fuses beta sigmoid, the prefix scan, Kbg row scaling and
+VNew decay into one VF. Decay reuses the raw gate slot. Vector selects the product
+when the valid prefix extrema are within [-80, 80] and the span is at most 80.
+Otherwise it selects the exponential of the prefix difference. Both StateAdd
+halves broadcast the energy at the last valid row directly from UB.
 
 Consumer AIC (chunk64 RunCubePrepare -> RunCubeQs -> RunCubeAfterWu):
   prime T/APrime pair 0/1, M_MTE1(0) and L0 releases 0..5

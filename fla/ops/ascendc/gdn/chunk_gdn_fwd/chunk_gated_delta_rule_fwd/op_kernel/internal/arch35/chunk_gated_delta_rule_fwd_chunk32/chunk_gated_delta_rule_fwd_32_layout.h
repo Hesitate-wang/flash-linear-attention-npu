@@ -19,7 +19,7 @@ constexpr uint32_t kUbV = 32 * 1024;
 // 32-row NZ pitch is 8 * (32*32 B + 32 B pad) = 8448. 16-row pitch is 8 * 544 = 4352.
 // The pad is the vsstb bank fix; L1 copies skip it. Slots after vnz move with it.
 constexpr uint32_t kNz32Pitch = 8448;
-constexpr uint32_t kNz32Elems = kNz32Pitch / sizeof(bfloat16_t);
+constexpr uint32_t kNormRecordElems = kBt * kDim;
 constexpr uint32_t kNz16Pitch = 4352;
 constexpr uint32_t kUbQnz = 40 * 1024;
 constexpr uint32_t kUbKnz = kUbQnz + kNz32Pitch;

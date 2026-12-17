@@ -420,7 +420,8 @@ def run_one(base_args: argparse.Namespace, name: str) -> bool:
                       for key, value in inputs.items()}
         torch.npu.synchronize()
         logger.info("input H2D copy finished")
-        if config["state_v_first"] and npu_inputs["initial_state"] is not None:
+        # Chunk32 and its CPU golden both consume the same physical [V, K] input.
+        if config["chunk_size"] != 32 and config["state_v_first"] and npu_inputs["initial_state"] is not None:
             logger.info("initial-state transpose started")
             npu_inputs["initial_state"] = npu_inputs["initial_state"].transpose(-1, -2).contiguous()
             torch.npu.synchronize()
