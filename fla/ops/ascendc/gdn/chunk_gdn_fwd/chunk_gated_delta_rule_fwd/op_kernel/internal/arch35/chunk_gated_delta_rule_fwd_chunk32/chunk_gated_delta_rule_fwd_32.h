@@ -256,6 +256,12 @@ public:
                 pUbK_[s] = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kPUbK + s * 8 * 1024);
                 pUbQ_[s] = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kPUbQ + s * 8 * 1024);
                 pUbKHat_[s] = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kPUbKHat + s * kNz32Pitch);
+#if FLA_GDN_CHUNK32_FIXPIPE_DECAY
+                static_assert(kPUbEnd + 4 * kNz32Pitch <= 248 * 1024);
+                streamKb_[s] = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kPUbEnd + (s + 2) * kNz32Pitch);
+                l1HPipe_[s] = buf.template GetBuffer<BufferType::ASCEND_CB, bfloat16_t>(kCL1PipeH + s * kCL1PipeHSlotBytes);
+#endif
+                pUbQe_[s] = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kPUbEnd + s * kNz32Pitch);
                 pUbQHat_[s] = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kPUbQHat + s * kNz32Pitch);
                 pUbL_[s] = buf.template GetBuffer<BufferType::ASCEND_UB, float>(kPUbKHat + s * kNz32Pitch);
                 pUbX_[s] = buf.template GetBuffer<BufferType::ASCEND_UB, float>(kPUbQHat + s * kNz32Pitch);
@@ -293,6 +299,11 @@ public:
             ubO_ = buf.template GetBuffer<BufferType::ASCEND_UB, bfloat16_t>(kUbQ);
         }
     }
+
+#if FLA_GDN_CHUNK32_FIXPIPE_DECAY
+    // Only route 33 uses the aligned Stream launch.
+    __aicore__ inline void ProcessAlignedStream();
+#endif
 
     __aicore__ inline void Process()
     {
@@ -1845,12 +1856,24 @@ private:
     }
 
     __aicore__ inline void PrepareProducerChunk(uint32_t chunk);
+#if FLA_GDN_CHUNK32_FIXPIPE_DECAY
+    __aicore__ inline void StreamInputs(uint32_t i);
+    __aicore__ inline void StreamFeatures(uint32_t i);
+    __aicore__ inline void StreamSolve();
+    __aicore__ inline void StreamWeights();
+    __aicore__ inline void StreamReadPair(uint32_t pair);
+    __aicore__ inline void StreamRecur();
+    __aicore__ inline void StreamValue(uint32_t i);
+    __aicore__ inline void StreamState();
+#endif
     __aicore__ inline void RunPipelineProducerAiv();
 
     __aicore__ inline void RunPipelineProducerAic();
 
+    template <bool kFull>
     __aicore__ inline void RunPipelineConsumerAic();
 
+    template <bool kFull>
     __aicore__ inline void RunPipelineConsumerAiv();
 
     __aicore__ inline void ProcessPipeline();
@@ -1910,6 +1933,11 @@ private:
     LocalTensor<bfloat16_t> l0A_[2], l0B_[2];
     LocalTensor<bfloat16_t> l0APrime_, l0BHalf_[4];
     LocalTensor<float> l0C0_, l0C1_, l0CD_, l0CQs_[2];
+    static_assert(kPUbEnd + 2 * kNz32Pitch <= 248 * 1024);
+    LocalTensor<bfloat16_t> pUbQe_[2];
+#if FLA_GDN_CHUNK32_FIXPIPE_DECAY
+    LocalTensor<bfloat16_t> streamKb_[2];
+#endif
     LocalTensor<bfloat16_t> pUbK_[2], pUbQ_[2], pUbKHat_[2], pUbQHat_[2];
     LocalTensor<bfloat16_t> pUbABf_[2], pUbAPrime_[2];
     LocalTensor<float> pUbL_[2], pUbX_[2], pUbRatio_[2];

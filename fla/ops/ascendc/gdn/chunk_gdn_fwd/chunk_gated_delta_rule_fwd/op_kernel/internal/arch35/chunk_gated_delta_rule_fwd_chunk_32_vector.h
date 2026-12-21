@@ -125,9 +125,11 @@ __aicore__ inline void CopyStatePanels32(LocalTensor<bfloat16_t> l1, LocalTensor
     constexpr uint32_t kRows = 64;
     constexpr uint32_t kFull = 128;
     constexpr uint16_t kBurst = static_cast<uint16_t>(kRows * 16 * sizeof(bfloat16_t) / 32);
-    for (uint32_t fc = fc0; fc < fc0 + nFc; ++fc) {
-        DataCopy(l1[fc * kFull * 16 + sub * kRows * 16], state[fc * kRows * 16], DataCopyParams(1, kBurst, 0, 0));
-    }
+    // Each AIV owns 64 contiguous rows per NZ panel. Skip the other
+    // AIV's 64 rows in L1 while reading consecutive panels from UB.
+    constexpr uint16_t gap = static_cast<uint16_t>((kFull - kRows) * 16 * sizeof(bfloat16_t) / 32);
+    DataCopy(l1[(fc0 * kFull + sub * kRows) * 16], state[fc0 * kRows * 16],
+             DataCopyParams(static_cast<uint16_t>(nFc), kBurst, 0, gap));
 }
 
 // The export VF already produced ND hat and rstd; this helper only stores them.
@@ -305,8 +307,7 @@ __aicore__ inline void L2NormQAndQexpVF(LocalTensor<bfloat16_t> &q, LocalTensor<
     }
 }
 
-// Producer-only normalization shared by K and Q. Consumer derives Kbg/QExp
-// from the exchanged normalized tiles, so no derived operand is computed here.
+// Round K and Q before scaling so both sides use the same BF16 inputs.
 __aicore__ inline void L2NormNzVF(LocalTensor<bfloat16_t> &x, LocalTensor<bfloat16_t> &xNz)
 {
     constexpr uint32_t kRow = 2 * kVl;
@@ -536,7 +537,7 @@ __aicore__ inline void ScanGateReg(RegTensor<float> &v, __ubuf__ float *gAddr,
     }
 }
 
-template <bool ScaleByTwo, bool kKeepG>
+template <bool ScaleByTwo, bool kKeepG, bool kWeights = false>
 __aicore__ inline void ProducerGateVF(LocalTensor<float> &g, LocalTensor<float> &eg,
                                       LocalTensor<bfloat16_t> &beta, LocalTensor<float> &betaOut,
                                       LocalTensor<uint32_t> &shiftIdx)
@@ -578,6 +579,11 @@ __aicore__ inline void ProducerGateVF(LocalTensor<float> &g, LocalTensor<float> 
         Duplicate(oneR, 1.0f, pregN);
         Div(rcp, oneR, v, pregN);
         StoreAlign(egAddr + 32, rcp, pregN);
+        if constexpr (kWeights) {
+            Mul(v, v, be, pregN);
+            Muls(v, v, -1.0f, pregN);
+            StoreAlign(egAddr + 128, v, pregN);
+        }
     }
 }
 
@@ -617,12 +623,41 @@ __aicore__ inline void ScaleRowsVF(LocalTensor<bfloat16_t> &x, LocalTensor<float
     }
 }
 
-// Each AIV scales its 16 rows with the precomputed Q or K factors.
+// Consumer Kbg uses half tiles with one padding block per NZ panel.
 __aicore__ inline void ScaleNz32VF(LocalTensor<bfloat16_t> &src, LocalTensor<bfloat16_t> &dst,
                                    LocalTensor<float> &eg, uint32_t gateBase)
 {
     constexpr uint32_t nRows = kBt / 2;
     constexpr uint32_t nzStride = kHalfNzBlkStride;
+    __ubuf__ bfloat16_t *srcAddr = (__ubuf__ bfloat16_t *)src.GetPhyAddr();
+    __ubuf__ bfloat16_t *dstAddr = (__ubuf__ bfloat16_t *)dst.GetPhyAddr();
+    __ubuf__ float *eAddr = (__ubuf__ float *)eg.GetPhyAddr();
+    __VEC_SCOPE__
+    {
+        MaskReg all = CreateMask<float, MaskPattern::ALL>();
+        MaskReg m16 = CreateMask<uint16_t, MaskPattern::ALL>();
+        uint32_t n128 = 128;
+        MaskReg m128 = UpdateMask<bfloat16_t>(n128);
+        RegTensor<float> even, odd, scale;
+        RegTensor<bfloat16_t> raw;
+        for (uint16_t row = 0; row < static_cast<uint16_t>(nRows); ++row) {
+            LoadAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(raw, srcAddr + row * 16, nzStride, m128);
+            Cast<float, bfloat16_t, kCastB162B32>(even, raw, m16);
+            Cast<float, bfloat16_t, kCastB162B32Hi>(odd, raw, m16);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, eAddr + gateBase + row);
+            Mul(even, even, scale, all);
+            Mul(odd, odd, scale, all);
+            StoreNzEvenOdd(dstAddr, row, even, odd, m16, m128, nzStride);
+        }
+    }
+}
+
+// Producer QExp uses a full tile with a 33-block panel stride.
+__aicore__ inline void ScaleAllNz32VF(LocalTensor<bfloat16_t> &src, LocalTensor<bfloat16_t> &dst,
+                                   LocalTensor<float> &eg, uint32_t gateBase)
+{
+    constexpr uint32_t nRows = kBt;
+    constexpr uint32_t nzStride = kNzBlkStride;
     __ubuf__ bfloat16_t *srcAddr = (__ubuf__ bfloat16_t *)src.GetPhyAddr();
     __ubuf__ bfloat16_t *dstAddr = (__ubuf__ bfloat16_t *)dst.GetPhyAddr();
     __ubuf__ float *eAddr = (__ubuf__ float *)eg.GetPhyAddr();
@@ -914,31 +949,23 @@ __aicore__ inline void APrimeFromRatio32VF(LocalTensor<float> qk, LocalTensor<fl
     __ubuf__ bfloat16_t *oAddr = (__ubuf__ bfloat16_t *)out.GetPhyAddr();
     __VEC_SCOPE__
     {
-        uint32_t lanes = 16;
-        MaskReg all = UpdateMask<float>(lanes);
+        MaskReg all = CreateMask<float, MaskPattern::VL32>();
+        // Compute a complete row, then scatter the two BF16 blocks directly into NZ.
+        MaskReg m32 = CreateMask<uint16_t, MaskPattern::VL32>();
         RegTensor<float> q, r, value, zero;
-        RegTensor<bfloat16_t> outB16;
+        RegTensor<bfloat16_t> packed, values, unused;
         Duplicate(zero, 0.0f, all);
-        for (uint16_t panel = 0; panel < 2; ++panel) {
-            for (uint16_t row = 0; row < static_cast<uint16_t>(kBt); ++row) {
-                const uint32_t col0 = static_cast<uint32_t>(panel) * 16U;
-                LoadAlign(q, qAddr + static_cast<uint32_t>(row) * kBt + col0);
-                LoadAlign(r, rAddr + static_cast<uint32_t>(row) * kBt + col0);
-                Mul(value, q, r, all);
-                const int32_t remaining = static_cast<int32_t>(row) + 1 - static_cast<int32_t>(col0);
-                if (remaining <= 0) {
-                    Cast<bfloat16_t, float, kCastB322B16>(outB16, zero, all);
-                    StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(
-                        oAddr + static_cast<uint32_t>(panel) * kBt * 16 + row * 16, outB16, all);
-                } else {
-                    uint32_t causalCount = remaining >= 16 ? 16U : static_cast<uint32_t>(remaining);
-                    MaskReg causalMask = UpdateMask<float>(causalCount);
-                    Select(value, value, zero, causalMask);
-                    Cast<bfloat16_t, float, kCastB322B16>(outB16, value, all);
-                    StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(
-                        oAddr + static_cast<uint32_t>(panel) * kBt * 16 + row * 16, outB16, all);
-                }
-            }
+        for (uint16_t row = 0; row < kBt; ++row) {
+            LoadAlign(q, qAddr + static_cast<uint32_t>(row) * kBt);
+            LoadAlign(r, rAddr + static_cast<uint32_t>(row) * kBt);
+            Mul(value, q, r, all);
+            uint32_t count = static_cast<uint32_t>(row) + 1U;
+            MaskReg valid = UpdateMask<float>(count);
+            Select(value, value, zero, valid);
+            Cast<bfloat16_t, float, kCastB322B16>(packed, value, all);
+            DeInterleave(values, unused, packed, packed);
+            StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(
+                oAddr + static_cast<uint32_t>(row) * 16U, values, kBt, m32);
         }
     }
 }
@@ -972,7 +999,7 @@ __aicore__ inline void StoreBf16Nz64(__ubuf__ bfloat16_t *nz, uint32_t row, RegT
 // chunk64 PrepareRightDecay + DecayVF, specialized to the chunk32 EG layout.
 // Consumer gate slot: eg holds the Q and K scales in consecutive 32-row
 // vectors. Vb uses betaOut and both VNew panels reuse g after the scan.
-template <bool ScaleByTwo>
+template <bool ScaleByTwo, bool kQuant = false>
 __aicore__ inline void ConsumerGateVF(LocalTensor<float> &g, LocalTensor<float> &eg,
                                        LocalTensor<bfloat16_t> &beta, LocalTensor<float> &betaOut,
                                        LocalTensor<uint32_t> &shiftIdx, uint32_t rows)
@@ -1024,6 +1051,17 @@ __aicore__ inline void ConsumerGateVF(LocalTensor<float> &g, LocalTensor<float> 
         Mul(ratio, last, inverse, lanes);
         Select(ratio, ratio, diff, safe);
         StoreAlign(gAddr, ratio, lanes);
+        if constexpr (kQuant) {
+            // Pack 32 positive scales as low FP32 words in a uint64 table.
+            // Bias the 13 low bits by half a step before conversion.
+            RegTensor<float> high;
+            Duplicate(high, 0.f, lanes);
+            RegTensor<uint32_t> offset;
+            Duplicate(offset, static_cast<uint32_t>(1U << 12), lanes);
+            Add((RegTensor<uint32_t> &)ratio, (RegTensor<uint32_t> &)ratio, offset, lanes);
+            MaskReg packedMask = CreateMask<float, MaskPattern::ALL>();
+            StoreAlign<float, StoreDist::DIST_INTLV_B32>(egAddr + 128, ratio, high, packedMask);
+        }
     }
 }
 

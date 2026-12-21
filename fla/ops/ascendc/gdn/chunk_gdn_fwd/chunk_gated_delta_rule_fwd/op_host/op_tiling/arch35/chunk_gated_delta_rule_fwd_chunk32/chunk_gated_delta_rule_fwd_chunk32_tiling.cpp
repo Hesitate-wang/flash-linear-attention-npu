@@ -344,8 +344,23 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     workspaceBytes = platform.GetLibApiWorkSpaceSize();
     aicNum = std::max<uint32_t>(static_cast<uint32_t>(platform.GetCoreNumAic()), 1U);
     const bool pipeline = taskCount <= static_cast<uint64_t>(aicNum / 2U);
-    const uint32_t blockDim = pipeline ? static_cast<uint32_t>(2U * taskCount)
+    // A contiguous split across two dies should leave an even number of AICs
+    // on each die. Keep all real P/C pairs adjacent and pad only the last pair.
+    const bool padPair = pipeline && (taskCount & 1U) != 0U && 2ULL * (taskCount + 1U) <= aicNum;
+    const uint32_t blockDim = pipeline ? static_cast<uint32_t>(2U * (taskCount + padPair))
                                        : static_cast<uint32_t>(std::min<uint64_t>(taskCount, aicNum));
+    uint64_t route = CHUNK_SIZE;
+    if (padPair) {
+        route = 34U; // General pipeline. Both AIC and AIV join mode 0.
+#if FLA_GDN_CHUNK32_FIXPIPE_DECAY
+        // Match ProcessPipeline's fixed-length Stream predicate. Only AIC joins mode 0.
+        if (batch == 1 && !hasCu && hasInitial == 0U && (seqNum == 0U || seqNum == 0x10000000U) &&
+            tiling->stateVFirst == 0U && tiling->allowNegEigval == 0U &&
+            chunksPerBatch >= 64U && tokens % (2 * CHUNK_SIZE) == 0) {
+            route = 33U;
+        }
+#endif
+    }
     tiling->coreNum = blockDim;
     tiling->pipeline = pipeline ? 1U : 0U;
     tiling->taskNum = static_cast<uint32_t>(taskCount);
@@ -374,7 +389,7 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     size_t *workspace = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspace);
     workspace[0] = static_cast<size_t>(workspaceBytes);
-    context->SetTilingKey(GET_TPL_TILING_KEY(GDN_TPL_BF16, static_cast<uint64_t>(CHUNK_SIZE)));
+    context->SetTilingKey(GET_TPL_TILING_KEY(GDN_TPL_BF16, route));
     context->SetBlockDim(blockDim);
     context->SetScheduleMode(1);
     return ge::GRAPH_SUCCESS;

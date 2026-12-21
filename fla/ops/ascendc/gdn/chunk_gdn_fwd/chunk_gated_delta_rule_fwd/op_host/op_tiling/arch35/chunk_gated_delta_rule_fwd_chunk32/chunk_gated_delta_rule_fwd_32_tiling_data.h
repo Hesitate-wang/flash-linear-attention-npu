@@ -3,6 +3,11 @@
 
 #include <cstdint>
 
+// Opt in only when the reduced precision of the per-channel decay is acceptable.
+#ifndef FLA_GDN_CHUNK32_FIXPIPE_DECAY
+#define FLA_GDN_CHUNK32_FIXPIPE_DECAY 1
+#endif
+
 struct ChunkGatedDeltaRuleFwd32TilingData {
     uint32_t B;
     uint32_t HV;

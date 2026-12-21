@@ -11,7 +11,47 @@
 
 #include "chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32_layout.h"
 
+#include "c_api/cube_datamove/cube_datamove.h"
+
 namespace GdnFwd32::Sparse {
+
+// The two 64x32 panels share the same 32 token columns. Keep their packed
+// scales in the Consumer's FB from the first M_FIX through the second FIX.
+__aicore__ inline void LoadStreamDecay(LocalTensor<uint64_t> factors)
+{
+    LocalTensor<uint64_t> fb(TPosition::C2PIPE2GM, 0, kBt);
+    // On 3510 each FB burst unit is 64 B. 32 packed uint64_t factors occupy 256 B.
+    constexpr uint16_t units = kBt * sizeof(uint64_t) / 64;
+    asc_copy_l12fb(reinterpret_cast<__fbuf__ void *>(fb.GetPhyAddr()),
+                   reinterpret_cast<__cbuf__ void *>(factors.GetPhyAddr()), 1, units, 0, 0);
+    SetFixPipeConfig(fb);
+    PipeBarrier<PIPE_FIX>();
+}
+
+// Vg consists of two separate 64x32 NZ tiles. VNew packs both panels
+// into a single 128x32 NZ tile. Only Vg reads the per-token FB table.
+template <bool kApplyDecay>
+__aicore__ inline void StoreStreamPanel(LocalTensor<bfloat16_t> dst, LocalTensor<float> src)
+{
+    constexpr uint16_t rows = kDim / 2;
+    constexpr uint16_t dstStride = (kApplyDecay ? rows : kDim) * 16U;
+    constexpr auto quant = kApplyDecay ? QuantMode_t::VQF322BF16_PRE : QuantMode_t::F322BF16;
+    asc_copy_l0c2l1(reinterpret_cast<__cbuf__ bfloat16_t *>(dst.GetPhyAddr()),
+                    reinterpret_cast<__cc__ float *>(src.GetPhyAddr()), kBt, rows, dstStride, rows,
+                    asc_unit_flag_mode::DISABLE, quant, asc_relu_pre_mode::NONE,
+                    false, false, false, false);
+}
+
+// Split the 128x64 FP32 D panel along M. Each AIV gets a 64x64 NZ tile.
+// No quantization or FPC reconfiguration is needed between the panels.
+__aicore__ inline void StoreStreamD(LocalTensor<float> dst, LocalTensor<float> src)
+{
+    constexpr uint16_t halfDim = kDim / 2;
+    asc_copy_l0c2ub(reinterpret_cast<__ubuf__ float *>(dst.GetPhyAddr()),
+                    reinterpret_cast<__cc__ float *>(src.GetPhyAddr()), halfDim, kDim, halfDim * 16U, kDim,
+                    0, asc_dual_dst_mode::DUAL_DST_SPLIT_M, asc_unit_flag_mode::DISABLE,
+                    QuantMode_t::NoQuant, asc_relu_pre_mode::NONE, false, false, false, false);
+}
 
 // L1 NZ to one L0 side. transposeA stores the source as [k, m]. No flags.
 __aicore__ inline void LoadL1ToL0A(LocalTensor<bfloat16_t> l1A, LocalTensor<bfloat16_t> l0A, int32_t m, int32_t k,

@@ -500,12 +500,19 @@ __global__ __aicore__ void chunk_gated_delta_rule_fwd(
                 q_hat, k_hat, q_rstd, k_rstd, beta_eff, h, o, initial_state, final_state,
                 workspace, fusedTiling);
         }
-    } else if constexpr (ROUTE == 32) {
+    } else if constexpr (ROUTE == 32 || ROUTE == 34) {
         GET_TILING_DATA_WITH_STRUCT(
             ChunkGatedDeltaRuleFwd32TilingData, chunk32Tiling, tiling);
+        if constexpr (ROUTE == 34) {
+            if (GdnFwd32::JoinGeneralPadding(chunk32Tiling.taskNum, chunk32Tiling.maxChunks)) {
+                return;
+            }
+        }
         const bool fastInfer = chunk32Tiling.stateVFirst == 0 && chunk32Tiling.allowNegEigval == 0 &&
                                (chunk32Tiling.seqNum & 0xf0000000u) == 0;
-        if (fastInfer) {
+        const bool betaOnly = chunk32Tiling.pipeline != 0 && chunk32Tiling.stateVFirst == 0 &&
+                              chunk32Tiling.allowNegEigval == 0 && (chunk32Tiling.seqNum & 0xf0000000u) == 0x10000000u;
+        if (fastInfer || betaOnly) {
             GdnFwd32::Kernel<true> op;
             op.Init(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
                     o, final_state, g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff,
@@ -518,6 +525,16 @@ __global__ __aicore__ void chunk_gated_delta_rule_fwd(
                     workspace, chunk32Tiling);
             op.Process();
         }
+#if FLA_GDN_CHUNK32_FIXPIPE_DECAY
+    } else if constexpr (ROUTE == 33) {
+        GET_TILING_DATA_WITH_STRUCT(
+            ChunkGatedDeltaRuleFwd32TilingData, chunk32Tiling, tiling);
+        GdnFwd32::Kernel<true> op;
+        op.Init(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
+                o, final_state, g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff,
+                workspace, chunk32Tiling);
+        op.ProcessAlignedStream();
+#endif
     } else if constexpr (ROUTE == 1) {
         GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes128>(
             q, k, v, beta, raw_g, gk, initial_state, cu_seqlens, chunk_indices,
