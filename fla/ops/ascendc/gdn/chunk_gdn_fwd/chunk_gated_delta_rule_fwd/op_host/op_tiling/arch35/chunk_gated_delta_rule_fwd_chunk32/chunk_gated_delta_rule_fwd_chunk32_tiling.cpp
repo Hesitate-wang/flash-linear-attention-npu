@@ -343,53 +343,43 @@ ge::graphStatus TilingForChunkGatedDeltaRuleFwdChunk32(gert::TilingContext *cont
     const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
     workspaceBytes = platform.GetLibApiWorkSpaceSize();
     aicNum = std::max<uint32_t>(static_cast<uint32_t>(platform.GetCoreNumAic()), 1U);
-    const bool pipeline = taskCount <= static_cast<uint64_t>(aicNum / 2U);
-    // A contiguous split across two dies should leave an even number of AICs
-    // on each die. Keep all real P/C pairs adjacent and pad only the last pair.
-    const bool padPair = pipeline && (taskCount & 1U) != 0U && 2ULL * (taskCount + 1U) <= aicNum;
-    const uint32_t blockDim = pipeline ? static_cast<uint32_t>(2U * (taskCount + padPair))
-                                       : static_cast<uint32_t>(std::min<uint64_t>(taskCount, aicNum));
-    uint64_t route = CHUNK_SIZE;
-    if (padPair) {
-        route = 34U; // General pipeline. Both AIC and AIV join mode 0.
-#if FLA_GDN_CHUNK32_FIXPIPE_DECAY
-        // Match ProcessPipeline's fixed-length Stream predicate. Only AIC joins mode 0.
-        if (batch == 1 && !hasCu && hasInitial == 0U && (seqNum == 0U || seqNum == 0x10000000U) &&
-            tiling->stateVFirst == 0U && tiling->allowNegEigval == 0U &&
-            chunksPerBatch >= 64U && tokens % (2 * CHUNK_SIZE) == 0) {
-            route = 33U;
-        }
-#endif
-    }
+    const uint32_t remainder = static_cast<uint32_t>(taskCount % aicNum);
+    const uint32_t sparseTasks = remainder <= aicNum / 2U ? remainder : 0U;
+    const uint32_t regularTasks = static_cast<uint32_t>(taskCount) - sparseTasks;
+    // A mixed launch keeps the full grid. Only a sparse-only launch can pad the
+    // last pair to keep adjacent Producer/Consumer groups on the same die.
+    const bool padPair = regularTasks == 0U && (sparseTasks & 1U) != 0U && 2ULL * (sparseTasks + 1U) <= aicNum;
+    const uint32_t blockDim = regularTasks == 0U ? 2U * (sparseTasks + padPair)
+                                                 : std::min(regularTasks, aicNum);
     tiling->coreNum = blockDim;
-    tiling->pipeline = pipeline ? 1U : 0U;
-    tiling->taskNum = static_cast<uint32_t>(taskCount);
+    tiling->regularTasks = regularTasks;
+    tiling->sparseTasks = sparseTasks;
     tiling->totalChunks = static_cast<uint32_t>(totalChunks);
     tiling->maxChunks = static_cast<uint32_t>(chunksPerBatch);
-    if (pipeline) {
-        if (seqNum > 1U) {
+    if (sparseTasks != 0U) {
+        if (hasCu && stateBatch > 1) {
             const int64_t longest = LongestPackedSequence(
-                context->GetOptionalInputTensor(INPUT_CU_SEQLENS), seqNum, tokens);
+                context->GetOptionalInputTensor(INPUT_CU_SEQLENS), static_cast<uint32_t>(stateBatch), tokens);
             tiling->maxChunks = static_cast<uint32_t>((longest + CHUNK_SIZE - 1) / CHUNK_SIZE);
         }
 
-        // Q/K records contain two contiguous 16-row halves. Padding exists only in UB.
+        // All Stream operands have the same lifetime. Size every chain from the shared maximum.
         constexpr uint64_t kNormBytes = CHUNK_SIZE * HEAD_DIM * sizeof(uint16_t);
         constexpr uint64_t kMatrixBytes = CHUNK_SIZE * CHUNK_SIZE * sizeof(uint16_t);
-        constexpr uint64_t kRecordBytes = 2ULL * kNormBytes + 2ULL * kMatrixBytes;
-        const uint64_t records = totalChunks * static_cast<uint64_t>(valueHeads);
-        if (records > (UINT64_MAX - workspaceBytes) / kRecordBytes) {
+        const uint64_t records = std::min<uint64_t>(tiling->maxChunks, GdnFwd32::kStreamRingChunks) * sparseTasks;
+        constexpr uint64_t recordBytes = GdnFwd32::kStreamNormTiles * kNormBytes + 2ULL * kMatrixBytes;
+        if (records > (UINT64_MAX - workspaceBytes) / recordBytes) {
             OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(
                 OP_NAME, "workspace", "pipeline workspace size overflow",
                 "the exchange records exceed the uint64 workspace range");
             return ge::GRAPH_FAILED;
         }
-        workspaceBytes += records * kRecordBytes;
+        workspaceBytes += records * recordBytes;
     }
     size_t *workspace = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspace);
     workspace[0] = static_cast<size_t>(workspaceBytes);
-    context->SetTilingKey(GET_TPL_TILING_KEY(GDN_TPL_BF16, route));
+    context->SetTilingKey(GET_TPL_TILING_KEY(GDN_TPL_BF16, CHUNK_SIZE));
     context->SetBlockDim(blockDim);
     context->SetScheduleMode(1);
     return ge::GRAPH_SUCCESS;

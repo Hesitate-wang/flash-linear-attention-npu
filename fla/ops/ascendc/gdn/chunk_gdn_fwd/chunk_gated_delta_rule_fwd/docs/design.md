@@ -243,200 +243,127 @@ QKMask 共享 ratio 不做 clamp。T 和 APrime 为 BF16；Consumer 的 W/U 及�
 FP32 累加。`Kbg` 的负号只改变表示：`U + (-trueW)@S` 与 `U - trueW@S` 代数等价，避免额外的
 Vector 减法。
 
-## 3. Chunk32 low-parallelism producer/consumer route
+## 3. Chunk32 调度
 
-The chunk32 Producer/Consumer route follows the file organization of `gdn_fwd_chunk_64_dev`. `chunk_gated_delta_rule_fwd_32_layout.h` owns pipeline generation IDs, memory maps and lifetime assertions; `chunk_gated_delta_rule_fwd_chunk_32_cube.h` owns Cube primitives; `chunk_gated_delta_rule_fwd_chunk_32_vector.h` owns sparse Vector and data-movement primitives; `chunk_gated_delta_rule_fwd_chunk_32_pipeline.h` consolidates synchronization, Producer/Consumer implementations and role dispatch. Thin mode-0 forwarders and one-expression slot/event accessors are inlined at their call sites, while Cube/Vector retain stage-level arithmetic primitives. The original grid-stride chunk32 path and shared primitives remain in `chunk_gated_delta_rule_fwd_chunk32/`; this organization changes no Stage, formula, resource lifetime or synchronization order.
+定长任务数为 `N = B × Hv`，变长任务数为 `N = 序列数 × Hv`。设 AIC 数为
+`C`，余量为 `r = N % C`。Chunk32 统一使用 `ROUTE = 32`。
+Host 按末轮剩余任务数划分普通段和 Sparse 段，一次启动完成两段。
 
-### 3.1 Scope and task mapping
+| 条件 | 普通任务数 `regularTasks` | 双核任务数 `sparseTasks` |
+| --- | ---: | ---: |
+| `r = 0` 或 `2r > C` | N | 0 |
+| `N = r` 且 `2r ≤ C` | 0 | N |
+| `N > C` 且 `0 < 2r ≤ C` | N − r | r |
 
-This route changes no public interface, CPU golden, numerical formula or output ownership. For fixed length, `chainCount=B*Hv`; for packed input, `chainCount=sequenceCount*Hv`. When `chainCount<=AIC/2`, host launches exactly `2*chainCount` MIX groups. Group `2*i` is the Producer and group `2*i+1` is the Consumer of chain `i=(sequence,hv)`. Other shapes retain the upstream grid-stride single-group implementation, including the `00e7284e` packed-task mapping.
+普通段按核数跨步处理任务。纯 Sparse 场景的任务数为奇数时，在资源允许的情况下补一对空闲核。
+Sparse 的第 `i` 条链由相邻的 MIX 组 `2i` 和 `2i+1` 分别负责 Producer 和 Consumer。
+混合调度保留全部 `C` 个组，按 `N - r + i` 定位输入、状态和输出。普通路径的变长预取
+也以 `N - r` 为界，即使分界落在同一序列的不同头之间。切换时 AIC 已收回本地流水事件，
+AIV 用 MTE3→V 和 MTE3→MTE2 事件保护末态写回后的 UB 复用。空闲 AIC 仍参与
+Sparse 的全局同步。以 32 核、33 个任务为例，普通路径每核处理一个任务，
+余下的任务由核 0 和 1 协作处理。
 
-All chains use a common synchronization bound. For packed input with valid host-readable `cu_seqlens`, `maxChunks=ceil(max(sequence_lengths)/32)`. Fixed-length inputs and unavailable or invalid offsets retain `ceil(T/32)`. Workspace allocation still uses `totalChunks`, the sum of per-sequence chunk counts. Empty sequences remain real Consumer chains and are not compacted out of `taskCount`: they join normal cross-core generations but skip actual KKT/inverse/H/O computation, while Consumer AIV writes their initial or zero final state. Both roles iterate all global generations for short and empty chains. Existing fast/general templates, export bits, GVA mapping, `egUseDiff_`, stateVFirst and H-export lifetime rules remain active.
+变长输入在最后一轮普通计算中可能出现长短序列并行。设核 `2r - 1` 负责的序列
+有 `L` 个块。编号大于等于 `2r` 的核不承担尾段计算，如果处理完 `L` 个块后还有
+普通任务，就用空闲的 MTE2 提前参与全局同步。每个普通块最多发出一次通知，
+交替复用两个 flag，复用前等待上一代。普通段结束时只补齐剩余通知和等待。
 
-### 3.2 Stage and workspace layout
+普通段和 Sparse 段在编译期分别初始化所需的缓冲区，混合调度按顺序复用片上空间。
 
-| Stage | Group / unit | Operation | Result |
-| --- | --- | --- | --- |
-| P0 | Producer parity-owner AIV | Load Q/K/gate/beta, normalize K/Q, compute gate ratios and export optional L2/gate/beta outputs | Padded K/Q in L1, compact K/Q in GM and ratios in UB |
-| P1 | Producer AIC | `KKT=K@K^T`, `QKT=Q@K^T`; BF16 inputs and FP32 accumulation | FP32 KKT/QK in owner AIV UB |
-| P2 | Producer owner AIV | Apply gate ratios, compute the 32x32 inverse, causal mask and public A export | BF16 T/APrime GM records |
-| C0 | Consumer both AIVs, each owning 16 rows | Load normalized K/Q and raw V/gate/beta; recompute sigmoid/cumsum and derive Kbg/QExp/Vb | Consumer-local L1 operands assembled from two half-row uploads |
-| C1 | Consumer AIC + both AIV | `U=T@Vb`, `W=T@Kbg`, `VNew=U+W@H` | VNew/VNewG and recurrent state |
-| C2 | Consumer AIC + both AIV | `O=APrime@VNew+QExp@H`, `D=K^T@VNewG` | Public O/H/final state |
+各段在入口选择 `Kernel<kFastInfer>` 模板。普通段单独运行、状态为 K 在前、使用普通 beta
+且无中间输出时可走快速模板。混合调度的普通段保留完整写回逻辑。Sparse 段在无初态、
+K 在前、普通 beta 且最多导出 beta_eff 时走快速模板。主循环沿用同一套 Stream 流水。
 
-Producer and Consumer retain the existing UB/L1/L0 absolute maps. The pipeline adds only GM workspace; public A remains optional and is never used as the T exchange buffer. Each normalized Q/K GM record occupies 8192 bytes. Producer MTE3 gathers rows 0–15 and 16–31 from the eight padded NZ panels into consecutive 4096-byte halves. Each Consumer AIV reads its own half with zero GM stride between bursts and inserts one 32-byte UB pad per 512-byte panel. Producer UB and L1 keep their original layouts.
+为缩短首块启动时间，单个 `ROUTE 32` 入口只内联 Sparse 快速路径。
+两种普通路径和全功能 Sparse 使用独立的 `RunStage` 模板实例。
+AIC 和 AIV 通过模板参数区分函数符号，避免在链接 MIX 镜像时合并同名函数。
+混合调度仍由普通段返回已发出的通知数，Sparse 段接着完成握手。
 
-With `R=totalChunks*Hv`, byte regions are `[0,8192R)` for Q, `[8192R,16384R)` for K, `[16384R,18432R)` for T and `[18432R,20480R)` for APrime. T remains an ND record converted during GM-to-L1; APrime is a complete tight-NZ record written and read contiguously, matching chunk64's exchange model. Public A retains its existing ND semantics. Records are chunk-major and head-second; varlen uses the same packed chunk prefix as H export. Every record has one producer and one consumer, so no GM overwrite acknowledgement is needed. Only flag-generation credits and Consumer L1 slots require release tracking.
+`gdn_common.h` 的 `GdnFwd32` 命名空间存放布局和同步常量，Vector、Cube
+和调度分别在 `chunk_gated_delta_rule_fwd_chunk_32_{vector,cube,pipeline}.h` 中。
 
-Producer follows the chunk64 role architecture with chunk32-sized storage. Raw K/Q and normalized K/Q use pair-parity double buffers. Each normalized slot reserves the full 8448-byte padded-NZ pitch, not the 8192-byte tight payload; static address assertions keep the two K slots, two Q slots and KKT storage disjoint. Three gate slots hold G/energy/beta/rstd, and two full FP32 ratio tiles are precomputed during preprocess. Normalized K UB aliases the inverse L tile and normalized Q UB aliases X; an input MTE3 release is consumed before that alias changes phase. T/APrime use two independent output slots, each with an MTE3 output release consumed two pairs later or at the chain tail. Six dedicated 8 KiB L1 K/Q slots indexed by `((chunk>>1)%3)*2+(chunk&1)` protect three pair generations and both lanes; the current-generation KKT/QK waits provide their reuse credit.
+### 3.1 数据流和工作区
 
-Consumer both AIVs execute identical stages on rows 0–15 and 16–31. Normalized K/Q use two 16-row padded-NZ UB slots with independent K/Q ready events, L1-upload releases and Q Vector-to-MTE2 releases. H has two full parity L1 slots. Public exports retain the existing chunk32 layout and ownership.
+| 执行单元 | 每个 chunk 的工作 |
+| --- | --- |
+| Producer AIV | 两个子核交替处理奇偶块。归一化 K、Q，生成 beta、门控前缀、Kbg、Qexp，求解 T 并生成因果矩阵 A′ |
+| Producer AIC | 沿 M 拼接 K 和 Q，一次计算 KKT 与 QKT。计算并舍入 `W = T @ Kbg` |
+| Consumer AIV | 每个子核处理 16 行 V 和 64 行状态。计算 Vb 和衰减系数，用 FP32 累加 D 并将 BF16 的 H 分两半交给下一块 |
+| Consumer AIC | 计算 VNew、Qexp @ H、D 和 O。直接从 L0C 写回 O |
 
-### 3.3 Synchronization and lifetime
+Sparse 按 `[chunk & 15][局部链号 i]` 复用 GM 环。每槽 K、Qexp、W
+各占 8 KiB，T、A′ 各占 2 KiB，均为 BF16。T 在 GM 为 ND，其余为 NZ。
+交换区大小为 `Sparse 任务数 × min(maxChunks, 16) × 28 KiB`，不含平台保留量。
+变长输入使用最长序列的块数作为全局上界，无法在 Host 读取边界时使用总长度估计。
 
-Consumer group-local readiness uses mode-2 aggregation rather than owner-specific mode-4 base/+16 routing: both half-row AIVs set the same base ID and AIC waits once; AIC sets once to release both AIVs. Cross-group mode-0 production and consumption and Producer's local mode-4 channels are unchanged.
+### 3.2 递归和状态布局
 
-| Channel | IDs / scope | Producer | Consumer |
-| --- | --- | --- | --- |
-| normalized K/Q | AIV mode-0 K `{10,11}`, Q `{14,15}`, selected by `pair&1` | MTE3 set after both half-record GM stores; pair `p>=2` first drains `p-2` | Both AIVs join once per global pair on MTE2, then return `p+2` credit when present |
-| T pair | AIC mode-0 `{7,12}` | MTE2 set after mode-2 aggregates both owner AIV stores | AIC joins before even/odd GM loads and returns `p+2` |
-| APrime pair | AIC mode-0 `{13,14}` | FIX set after mode-2 aggregation and KKT/QK UB backpressure | AIC joins before the pair GM loads and returns `p+2` |
-| T/APrime pair completion | Producer mode-2 flags 2/4 | Each valid AIV posts after its store; AIV1 posts an odd-tail dummy | Producer AIC waits once per valid local pair |
+Consumer AIC 计算 `VNewᵀ = [Vbᵀ, Hᵀ] @ [Tᵀ; Wᵀ]`。
+归约维为 160，输出列对应 32 个 token。AIV0 将 32 个衰减系数按低位为
+FP32、高位为零的 64 位记录搬入 L1。AIC 在收到 Vb 就绪信号后将其送入 FB。
+Fixpipe 分别写出计算 D 用的衰减后 VNew 和计算 O 用的未衰减 VNew。
+系数打包前加半个量化步长，结果与在 AIV 上做 FP32 乘法可能有舍入差异。
 
-Consumer primes generations 0/1; Producer drains the final one or two generations. Dummy rounds contain no GM access but retain the same credit order. Consumer T/APrime L1 slots use parity. `MTE2_MTE1{0,1}` and `{2,3}` are ready events; `MTE1_MTE2{0,1}` and `{2,3}` are independent releases after the final L1-to-L0 read. A later same-slot GM copy waits only its matching release, and the chain tail drains the final active slots.
+每个 AIV 维护状态的 64 个连续行，分为 8 个 `[64,16]` 面板。初始状态以 FP32
+参与递归，Cube 使用 BF16 副本。记 Vg 为乘过衰减系数的 VNew。
 
-Consumer group-local mode-2 readiness aggregates both AIVs instead of chunk64 `AicWaitBoth`/`AicPublishToBoth`: each half-row AIV publishes the same base ID and AIC waits once, while AIC publishes one result event to both AIVs.
+- `[K,V]` 布局沿 V 计算 `D = Kᵀ @ Vg`。Sparse 阶段每个任务使用一对相邻的 Producer 和 Consumer 核。
+  至少有两个 Sparse 任务且无需导出 H 时使用 4×32，其他情况使用 2×64。
+  每个分片就绪后，两个 AIV 分别更新 64 行状态并把对应的 H 分片发回 L1。
+- `[V,K]` 布局且每块导出 H 时，按 K 分两次计算 `Dᵀ = Vgᵀ @ K`。每个 V 行需要两组 K 面板，
+  因此 AIC 收齐两个 H 就绪信号后再按行读取。
 
-| Flag | Producer of the event | Consumer wait point (chunk64 equivalent) |
-| --- | --- | --- |
-| `kPipeKbgPairDone` | Both AIVs set mode-2 ID 8 after K/Kbg L1 upload | AIC waits once on MTE1 before the T load and `T@Kbg`; the wait completes only after both AIVs report (`kConsW`; Vb precedes Kbg on MTE3, so this also covers `kConsU`) |
-| `kPipeQPairDone` | AIV after QExp L1 upload | AIC before QS-C1 (`kConsQExp`) |
-| `kPipeHPairDone` | AIV after each StateAdd panel's H upload, shared by H0/H | AIC before QS-C1 / QS-C2 (`kConsS` / `kConsS1`) |
-| `kPipeVnewPairDone` | AIC after each W@H VNew FP32 Fixpipe, shared by P/P1 | AIV before the matching VNewG panel (`kConsP` / `kConsP1`) |
-| `kPipeVgPairDone` | AIV after each VNewG L1 panel, shared by V/V1 | AIC before D-C1 / D-C2; `[V,K]` state waits both before D-C1 (`kConsRight` / `kConsRight1`) |
-| `kPipeDPairDone` | AIC after each D state-column panel Fixpipe, shared by D/D1 | AIV before StateAdd-C1 / C2 (`kConsD` / `kConsD1`) |
-| `kPipeOPairDone` | AIC after the scaled O Fixpipe | AIV MTE3 before the O store (`kConsOL`) |
+4×32 的每片 VNewᵀ 占 L0C 中连续的 32×32 个 FP32 元素。
+L0A 的前 40 KiB 存放四个 32×160 的 BF16 输入，后面紧接 Q。每片 Vg 单独写入 L1，
+每算完下一片 VNew 即可算前一片 D。Qexp @ H 仍按两组 64 列计算。
+在最后一片 D 前，Fixpipe 一次将四片未衰减的 VNew 写入 L1，再按 token 分块在 L0B 中交错排列供 O 使用。
+D 占用的 L0C 和 UB 空间总量不变。每个 flag 按顺序交接两片，D 使用 6、7，H 使用 1、2。
 
-There is no Consumer O-store acknowledgement. As in chunk64, `kFlagV(i+1)` is set on AIV MTE3 behind the O store of chunk `i`, and the AIC waits it before D-C1 and therefore before the next O Fixpipe overwrites `ubO_`. The legacy route keeps `kFlagOd`.
+需要导出 H 时，AIV 在更新前按连续行写回。若 V 在前且无需导出 H，
+仅在导入初态和写回末态时转置，递归仍按 K 在前执行，以便提前发布第一组面板。
+布局选择在循环外完成，两种布局共用 AIV 循环和工作区。末块不再发布 H。
+FP32 状态在 ND 和面板之间转换时，每次从 8 个面板各搬运 8 个元素，两次覆盖一行。
 
-Consumer uses the existing `WaitHForWH`, H-export and `DrainExport` behavior. Producer writes hats/rstd/g_cumsum/beta_eff/A; Consumer writes O/H/final_state. Consumer Kbg/QExp are computed from BF16 normalized records, adding one BF16 rounding relative to the original register-local scaling. All other formulas and FP32 state accumulation order are unchanged.
+同一 K 头只由对应的第一个 V 头导出 Q/K 的归一化结果和 rstd。
+K 和 Q 各占 32 个 FP32 的 rstd 缓冲，归一化 Q 时可以同时写出 K。
+原始输入槽由 MTE3 向 MTE2 归还，尾块清零前再将这次归还通知给 Vector。
+两个归一化 NZ 槽在缩放和搬运后复用为求解临时矩阵。
 
-The Producer publishes K first so the AIC can start KKT. A single VF computes beta sigmoid, the gate prefix sum and the range flag. The Producer signals V_S, normalizes and publishes Q, then waits on V_S before reading the flag. This lets QKT start independently of the ratio calculation. Prefixes outside [-80, 80] use the exponential of differences. Other prefixes use the product of exponentials and reciprocals.
+### 3.3 预取和同步
 
-The Producer drains optional K-hat, Q-hat and gate exports immediately. K-hat must finish before Q normalization reuses the shared rstd slot. Public A needs no drain: its MTE3 read precedes the slot's T/APrime output release, which the pair+2 Cast already waits.
+所有 AIC 都参加 ⌈maxChunks/2⌉ 轮同步。短链完成有效块后只参加剩余
+握手，空序列由 Consumer AIV 原样传递初始状态，无初始状态时写零。最后一对只有一块时，Producer
+AIV1 仍参加配对通知并消费相应的 Kbg 释放信号。
 
-### 3.4 Schedule
+完整序列和带尾块序列共用 AIV 主循环。稳态按 32 行预取，尾块仅在启动或收尾时补零。
+门控按字节搬运以支持非对齐起点，状态衰减取最后一个有效 token，O 和 beta_eff 只写有效行。
 
-```text
-Producer AIV lane s:
-  prologue: Load(s) -> PrepareProducerChunk(s) [publish K -> gate VF -> publish Q -> ratios]
-            -> Load(s+2)
-  for c=s; c<localChunks; c+=2:
-    PrepareProducerChunk(c+2) in the opposite input/ratio slot
-    Load(c+4)
-    wait local KKT(c) and the current normalized-input release
-    build L from KKT/beta/ratio(c), solve X in the aliased normalized UB
-    wait the pair-2 output release, cast/write T(c), set mode-2 T
-    wait local QK(c), apply ratio(c), write APrime(c)
-    set the current output MTE3 release and mode-2 APrime
-  drain the final two output releases and normalized generations
+Consumer AIV 将 V 和门控按块号对 3 取模，每槽分别占 4 KiB 和 2 KiB。
+Vb 使用两个 4.25 KiB 的 NZ 槽。
 
-Producer AIC:
-  for p=0..globalPairs-1:
-    if p>=2: wait T/APrime credits for p-2
-    run KKT for both lanes, then QK for both lanes
-    for a local pair: wait both T stores, set global T(p),
-                      wait both APrime stores, set global APrime(p)
-    otherwise: set dummy T/APrime(p)
-  drain final credits and local L0 events
+1. 启动时按实际块数发布前一到两块 Vb 和衰减系数。快速推理将全零的 FP32 状态直接作为
+   初始 BF16 H 的搬运源，在读取首块输入时上传到 L1。
+2. 稳态在等待第 i 块 D0 前，计算第 i+2 块的 Gate 和 ScaleV，将 Vb 暂存在 UB。
+   第 i 块 H0 更新后即可搬入后续输入，其余状态分片仍从独立的衰减区读数。
+   本块 H 的写回全部排入 MTE3 后，再向 L1 发布第 i+2 块 Vb 和系数，此时 AIC 已读完第 i 块的同槽数据。
+3. 最后至多两块只更新状态，末块无需把 H 发回 L1。
 
-Consumer AIV, identical on both lanes except for the 16-row half:
-  prologue: prime the Vb/Kbg/QExp UB releases, issue gate/V(0),
-            preprocess gate and decay(0), issue the initial-state GM read (MTE2 event 2),
-            issue gate/V(1) when present, compute Vb(0), preload normalized
-            Q/K(0/1), compute Kbg(0), upload Vb/K/Kbg(0) -> kFlagQk,
-            compute/upload QExp(0) -> kFlagQ, convert the initial state,
-            upload H -> kFlagH0/kFlagH
-  for i=0..maxChunks-1:
-    for 2 <= i+1 < nChunk: queue K(i+1) then Q(i+1) on MTE2
-      wait for each slot release and join each publication on even indices
-      signal K ready before waiting for Q
-    preprocess gate/beta and decay(i+1)
-    compute Vb(i+1) and Kbg(i+1)
-    wait P0 -> VNew-decay columns 0..63 -> publish V half 0
-    wait P1 -> VNew-decay columns 64..127 -> publish V half 1
-    issue gate(i+2) and V(i+2)
-    upload Vb/K/Kbg and compute/upload QExp(i+1)
-    wait D0 -> StateAdd columns 0..63 -> upload S half 0
-    wait D1 -> StateAdd columns 64..127 -> upload S half 1
-    wait O -> UB2GM O(i), with no store acknowledgement
-  an empty chain writes initial/zero state; drain exports and write final state
+Producer 在收到 KKT 和 QKT 后，用一次向量循环为两者生成门控系数。
+每行的 FP32 系数同时用于前代输入和因果掩码矩阵 A'。前缀安全时沿用
+指数与倒数相乘，否则计算前缀差的指数。前代仍按四组各 8 行求解，
+只读取严格下三角。A' 保留对角线，上三角清零，转换为 BF16 后直接写成
+NZ。Stream 省去每个 chunk 在 UB 写一份 4 KiB 比值矩阵和读两次该矩阵。
+由于 A' 的生成提前到求解前，同槽前一轮的 MTE3 完成事件也提前到融合
+计算前等待。
 
-Consumer gate/beta/energy uses three modulo-3 slots and raw V uses two parity
-slots. Every gate reload first drains earlier Vector work (`V_MTE2` 5), as
-chunk64 IssueGateInputs does. Normalized K/Q and all derived operands are loaded
-and computed in 16-row halves. Vb, Kbg and QExp UB staging each own one MTE3-to-
-Vector release (IDs 3/4/5), set after that buffer's L1 upload and waited before
-its next Vector write; the K UB slot is released to the chunk+2 load right after
-the K upload, and the Q UB slot right after the QExp Vector read. VNew uses two
-64-column generations with two simultaneous Fixpipe outputs:
-FP32 ND UB for the Vector decay computation and BF16 NZ L1 for the O operand.
-There is no pipeline UB-VNew-to-L1 round trip. Each direct L1 half publishes a
-FIX_MTE1 release consumed before O loads the full VNew tile. Consumer AIV reads
-FP32 UB VNew, computes VNewG in FP32, converts only that Cube operand to BF16,
-and uploads VNewG/Right to L1. D likewise Fixpipes its two state-column panels
-as FP32 NZ UB, each panel split by rows between the AIVs; StateAdd reads FP32 D
-directly without a BF16 round trip. The FP32 state and BF16 H mirror remain
-separate. Each FP32 VNew or D panel uses a single Fixpipe transfer that
-splits the rows across both AIVs. The Consumer fuses beta sigmoid, the prefix scan, Kbg row scaling and
-VNew decay into one VF. Decay reuses the raw gate slot. Vector selects the product
-when the valid prefix extrema are within [-80, 80] and the span is at most 80.
-Otherwise it selects the exponential of the prefix difference. Both StateAdd
-halves broadcast the energy at the last valid row directly from UB.
+Consumer 在两个 H 槽之后使用 L1 的 [256, 480) KiB，分为 8 个 28 KiB
+的槽。槽内依次放置 K、Qexp、W、T 和 A'，地址由 chunk 序号对 8 取模。
+每槽各有一对 MTE2 到 MTE1 的就绪事件和反向的复用事件。
 
-Consumer AIC (chunk64 RunCubePrepare -> RunCubeQs -> RunCubeAfterWu):
-  prime T/APrime pair 0/1, M_MTE1(0) and L0 releases 0..5
-  for c=0..maxChunks-1:
-    at even c: join T/APrime(pair(c)) and issue valid even/odd GM-to-L1 loads
-    for a valid c:
-      Prepare: wait mode-2 K/Kbg readiness; load T once and release its L1 slot;
-               T@Kbg -> W Fixpipe to L1 (FIX_MTE1 0); T@Vb -> U in L0C,
-               completion left in flight. No previous-O wait is needed here:
-               A0/B0/B1/C0/C1 are disjoint from previous APrime/VNew/QS.
-      QS:      wait kFlagQ and H-C1; QExp@H-C1 into QS accumulator(c&1);
-               wait H-C2 and only then consume previous-O M_MTE1(0) before
-               reusing B3 for the second H panel; QExp@H-C2 under T@Vb
-      AfterWu: retire T@Vb, wait W in L1, load W; W@H-C1 -> VNew half 0
-               (kFlagP); W@H-C2 -> VNew half 1 (kFlagP1)
-               wait VNewG-C1 ([V,K]: both halves); load the full 128-row D
-               operand once; D-C1 -> both AIVs' rows (kFlagD)
-               load APrime behind QExp; wait VNewG-C2; D-C2 (kFlagD1) while
-               the full VNew loads into the released H-C2 slot
-               APrime@VNew accumulates into QS accumulator(c&1) -> scaled O (kFlagO)
-  drain final matrix releases, M_MTE1(0) and L0 releases 0..5
-```
-
-### 3.5 Chunk32 Consumer L0 layout and release ownership
-
-The Consumer follows the chunk64 QS-before-WH architecture with chunk32-sized
-regions. L0C uses `[0,16 KiB)` for U/VNew, `[32,48 KiB)` for W scratch,
-`[64,128 KiB)` for the two 128x64 FP32 D state-column panels, and
-`[128,144 KiB)` / `[160,176 KiB)` for even/odd QS/O accumulators. The 176 KiB
-peak is below the 256 KiB L0C budget. Producer/legacy L0C bank 1 uses 32 KiB so
-its result regions remain disjoint.
-
-L0A bank 0 holds T, then corrected W, then the full 128x32 transposed D operand
-(K for `[K,V]`, VNewG for `[V,K]`) at ordered points. Bank 1 holds QExp in its
-first 8192 bytes and APrime at the following 8192-byte offset, so next-chunk
-QExp cannot overwrite previous APrime. M_MTE1(0) ownership is explicit:
-previous O -> QS B3, T@Vb -> W/A0, W@H-C2 -> D/A0, D-C1 -> VNew/B3, and O ->
-next-chunk B3. W@H-C1/C2 use disjoint C0 halves and share the C2 completion
-token; no C1 M_MTE1 round trip remains. VNew sets only C2 FIX_MTE1(1), whose
-ordered FIX completion also covers C1, while W keeps the independent event 0.
-first 8 KiB and APrime at byte offset 8 KiB. L0B has four 16 KiB slots: Kbg/Vb
-use slots 0/1 and are reused by the D-C1/D-C2 B panels, QS and W@H retain H in
-slots 2/3, and O's VNew reuses slot 3 after D-C1 retires (W@H-C2 is earlier in
-Matrix order).
-
-`M_MTE1(0)` is the only cross-GEMM L0 operand token, as in chunk64: it is primed
-once, waited at the chunk head (retiring the previous O GEMM), after T@Vb,
-between W@H panels, before the D operand load and before the VNew load, and set
-after each of those GEMMs. `M_MTE1(1)` is local to the D-C2/O hand-off.
-`MTE1_M(0)` is always set and waited back to back.
-
-FIX_M ownership is 0=U/VNew, 1=W, 2/5=even/odd QS-O and 3/4=D-C1/C2. The
-pipeline Consumer primes and drains all six IDs. QS initialization waits only
-the same-parity O release. `FIX_MTE1(0)` carries W to its deferred L0A reload
-and then VNew-C1; `FIX_MTE1(1)` carries VNew-C2. `ubO_` reuse needs no store
-acknowledgement (Section 3.3).
-
-Pipeline FP32 UB staging uses phase-disjoint aliases. FP32 VNew occupies the
-legacy BF16-D staging interval. FP32 D occupies the legacy U/VNew/VNewG/O
-interval after their current L1 consumers have retired; pipeline O staging moves
-to the otherwise unused raw-Q interval. BF16 initial/final-state staging shares
-the H-export interval, which is legal because initial/final state conversion and
-per-chunk H export are disjoint phases. The asynchronous initial-state read keeps
-these intervals legal: FP32 staging overlaps gate slot 1's Be, all of gate slot 2
-and FP32 D, whose first writers are PreparePipelineGate(1), the barrier-guarded
-IssuePipelineGate(2) and the chunk-0 D Fixpipe, all after the conversion. Static
-assertions cover the FP32 VNew/D interval ends.
+1. 启动时初始化槽的复用事件，按全局轮数发出至多两组跨核许可，只预取本链的有效数据。
+2. 稳态中，当前对 p 的奇数 chunk 已将 A' 搬到 L0，且已发出第一半 D 的
+   就绪信号后，发起第 p+2 对的 MTE2。此时下一对已有预取，剩余的 D 分片
+   和 O 仍可使用当前的 L0 操作数。每对 GM 数据仍只等一次发布信号，
+   读完本对所有有效 chunk 后归还后续预取需要的许可。
+3. 只在目标对存在时发起预取。对于奇数序号 i=2p+1，目标首块是 i+3。
+   只有一个有效 chunk 时只搬运该块。退出时回收全部 8 个槽的复用事件。

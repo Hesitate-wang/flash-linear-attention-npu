@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Tianjin University, Ltd.
  * CANN Open Software License Agreement Version 2.0.
  *
- * Shared on-chip buffers and chunk64 sparse contracts, layouts and helpers.
+ * Shared on-chip buffers and the chunk64 and chunk32 layouts and synchronization flags.
  * Concrete Vector/Cube math and Producer/Consumer schedules stay in arch35.
  */
 #ifndef CHUNK_GATED_DELTA_RULE_FWD_GDN_COMMON_H
@@ -271,5 +271,166 @@ constexpr int32_t kConsQReleaseEventIds[2] = {3, 4};
 constexpr int32_t kConsAPrimeReleaseEventIds[2] = {2, 3};
 
 } // namespace ChunkGatedDeltaRuleFwdChunk64
+
+namespace GdnFwd32 {
+using namespace AscendC;
+using GdnFwdCommon::BufferType;
+using GdnFwdCommon::OnChipBuffer;
+using GdnFwdCommon::kDim;
+using GdnFwdCommon::kFixUbNz2Nd;
+
+constexpr int kBt = 32;
+// vsstb splits a 256 B register into 8 datablocks. A block stride divisible by 8
+// keeps every write in one UB bank group (8 cycles). +1 puts them in 8 groups.
+constexpr int kNzBlkStride = kBt + 1;
+constexpr int kHalfNzBlkStride = 17;
+constexpr float kEps = GdnFwdCommon::kL2NormEps;
+constexpr int32_t kVl = 64;
+
+constexpr AscendC::FixpipeConfig kFixUbNz = {AscendC::CO2Layout::NZ, true};
+
+constexpr uint16_t kAiv1 = GdnFwdCommon::kAiv1FlagOffset;
+constexpr uint16_t kFlagQk = 0;
+constexpr uint16_t kFlagQ = 9;
+constexpr uint16_t kFlagKkt = 1;
+constexpr uint16_t kFlagInv = 2;
+constexpr uint16_t kFlagH = 3;
+// Columns 0-63 of H. Both AIVs post this once their first four panels are in
+// L1, so w@H's first N-half overlaps the second saxpy.
+constexpr uint16_t kFlagH0 = 11;
+constexpr uint16_t kFlagP = 4;
+constexpr uint16_t kFlagV = 5;
+constexpr uint16_t kFlagO = 6;
+constexpr uint16_t kFlagD = 7;
+constexpr uint16_t kFlagOd = 8;
+constexpr uint16_t kFlagAttn = 10;
+
+constexpr uint32_t kUbState = 0;
+constexpr uint32_t kUbQ = 16 * 1024;
+constexpr uint32_t kUbK = 24 * 1024;
+constexpr uint32_t kUbV = 32 * 1024;
+// 32-row NZ pitch is 8 * (32*32 B + 32 B pad) = 8448. 16-row pitch is 8 * 544 = 4352.
+// The pad is the vsstb bank fix; L1 copies skip it. Slots after vnz move with it.
+constexpr uint32_t kNz32Pitch = 8448;
+constexpr uint32_t kNormRecordElems = kBt * kDim;
+constexpr uint32_t kNz16Pitch = 4352;
+constexpr uint32_t kUbQnz = 40 * 1024;
+constexpr uint32_t kUbKnz = kUbQnz + kNz32Pitch;
+constexpr uint32_t kUbKbg = kUbKnz + kNz32Pitch;
+constexpr uint32_t kUbQexp = kUbKbg + kNz32Pitch;
+constexpr uint32_t kUbVnz = kUbQexp + kNz32Pitch;
+constexpr uint32_t kUbG = kUbVnz + kNz32Pitch;
+constexpr uint32_t kUbBeta = kUbG + 1024;
+constexpr uint32_t kUbBe = kUbBeta + 1024;
+constexpr uint32_t kUbEg = kUbBe + 2048;
+constexpr uint32_t kUbKkt = kUbEg + 4096;
+constexpr uint32_t kUbQk = kUbKkt + 4096;
+constexpr uint32_t kUbL = kUbQk + 4096;
+constexpr uint32_t kUbA = kUbL + 4096;
+constexpr uint32_t kUbAbf = kUbA + 4096;
+constexpr uint32_t kUbAttn = kUbAbf + 2048;
+constexpr uint32_t kUbU = kUbAttn + 2048;
+constexpr uint32_t kUbVn = 128256;
+constexpr uint32_t kUbVg = kUbVn + kNz16Pitch;
+constexpr uint32_t kUbO = kUbVg + kNz16Pitch;
+// Two 32-row D slices per AIV, so the cube can land both before the saxpy.
+constexpr uint32_t kUbD = 182016;
+// FP32 recurrence, 64x128. The BF16 cube image stays at kUbState.
+constexpr uint32_t kUbStateF = 198400;
+// FP32 ND staging. Same bytes as the KKT tile; Init and the final store finish
+// before that tile is live.
+constexpr uint32_t kUbNdF = kUbKkt;
+constexpr uint32_t kUbEye = 149248;
+constexpr uint32_t kUbOfp32 = kUbO + (kBt / 2 * kDim) * sizeof(bfloat16_t);
+static_assert(kUbOfp32 + (kBt / 2 * kDim) * sizeof(float) <= kUbEye);
+constexpr uint32_t kUbSh = 153344;
+constexpr uint32_t kUbScratch = 157440;
+constexpr uint32_t kUbG2 = 165632;
+constexpr uint32_t kUbEg2 = 167680;
+// ND image of this AIV's 64x128 state. UB ends at 248KB.
+constexpr uint32_t kUbHnd = 231168;
+
+constexpr uint32_t kL1H = 0;
+constexpr uint32_t kL1Slot = 40 * 1024;
+constexpr uint32_t kL1Stride = 56 * 1024;
+constexpr uint32_t kOffQ = 0;
+constexpr uint32_t kOffK = 8 * 1024;
+constexpr uint32_t kOffVb = 16 * 1024;
+constexpr uint32_t kOffKbg = 24 * 1024;
+constexpr uint32_t kOffQexp = 32 * 1024;
+constexpr uint32_t kOffA = 40 * 1024;
+constexpr uint32_t kOffAttn = 42 * 1024;
+constexpr uint32_t kOffW = 44 * 1024;
+constexpr uint32_t kL1Vn = 160 * 1024;
+constexpr uint32_t kL1Vg = 168 * 1024;
+// Producer-only K/Q: two pairs of two chunks each.
+constexpr uint32_t kL1PipeK = kL1Slot;
+constexpr uint32_t kL1PipeQ = kL1PipeK + 32 * 1024;
+
+// One global AIC credit per pair parity. All other sparse handshakes stay within a group.
+constexpr uint16_t kPipeAttnFlags[2] = {13, 14};
+constexpr uint16_t kPipeAttnPairDone = 4;
+// Two-half generations share an ID only when Set/Wait order is identical.
+constexpr uint16_t kPipeVbPairDone = 0;
+constexpr uint16_t kPipeHPairDone = 1;
+constexpr uint16_t kPipeDPairDone = 6;
+constexpr uint16_t kPipeKbgPairDone = 8;
+static_assert(kPipeVbPairDone != kPipeKbgPairDone);
+// Pipeline Producer: chunk64 role/lifetime architecture with chunk32 tiles.
+// Raw and normalized K/Q are pair-double-buffered. L/X alias normalized K/Q;
+// the BF16 T and APrime outputs have separate slots.
+constexpr uint32_t kPUbK = 0;
+constexpr uint32_t kPUbQ = 16 * 1024;
+constexpr uint32_t kPUbKHat = 32 * 1024;
+constexpr uint32_t kPUbQHat = 49 * 1024;
+constexpr uint32_t kPUbKkt = 66 * 1024;
+constexpr uint32_t kPUbQk = 70 * 1024;
+constexpr uint32_t kPUbGates = 82 * 1024;
+constexpr uint32_t kPUbGateSlotBytes = 2 * 1024;
+constexpr uint32_t kPUbGateEg = 256;
+constexpr uint32_t kPUbGateBe = 1024;
+constexpr uint32_t kPUbGateRstd = 1536;
+constexpr uint32_t kPUbGateRawBeta = 1792;
+static_assert(kPUbGateRstd + 2 * kBt * sizeof(float) <= kPUbGateRawBeta);
+constexpr uint32_t kPUbShift = 88 * 1024;
+constexpr uint32_t kPUbEye = 98 * 1024;
+constexpr uint32_t kPUbOut = 102 * 1024;
+constexpr uint32_t kPUbOutSlotBytes = 4 * 1024;
+constexpr uint32_t kPUbEnd = kPUbOut + 2 * kPUbOutSlotBytes;
+static_assert(kPUbKHat + 2 * kNz32Pitch <= kPUbQHat);
+static_assert(kPUbQHat + 2 * kNz32Pitch <= kPUbKkt);
+static_assert(kPUbGates + 2 * kPUbGateSlotBytes <= kPUbShift);
+static_assert(kPUbShift + 6 * 64 * sizeof(uint32_t) <= kPUbEye);
+static_assert(kPUbEye + 4 * 1024 <= kPUbOut);
+static_assert(kPUbEnd <= 248 * 1024);
+
+// Consumer UB: while updating H[i], keep the gates of i, i+1 and i+2 live.
+// Vb[i+2] stays in UB until the AIC has consumed L1 slot i.
+constexpr uint32_t kCInputSlots = 3;
+constexpr uint32_t kCUbVin = kUbQ;
+constexpr uint32_t kCUbVinBytes = (kBt / 2) * kDim * sizeof(bfloat16_t);
+constexpr uint32_t kCUbVb = kUbQnz;
+constexpr uint32_t kCUbGateBase = 52 * 1024;
+constexpr uint32_t kCUbGateBytes = 2048;
+constexpr uint32_t kCUbBetaOffset = 256;
+constexpr uint32_t kCUbBeOffset = 512;
+constexpr uint32_t kCUbEgOffset = 1024;
+static_assert(kCUbVin + kCInputSlots * kCUbVinBytes <= kCUbVb);
+static_assert(kCUbVb + 2 * kNz16Pitch <= kCUbGateBase);
+static_assert(kCUbEgOffset + (128 + 2 * kVl) * sizeof(float) <= kCUbGateBytes);
+static_assert(kCUbGateBase + kCInputSlots * kCUbGateBytes <= kUbNdF);
+constexpr uint32_t kCUbDF = kUbU;
+static_assert(kCUbDF + 64 * kDim * sizeof(float) <= kUbEye);
+constexpr uint32_t kCL1PipeH = 192 * 1024;
+constexpr uint32_t kCL1PipeHSlotBytes = 32 * 1024;
+
+// Pipeline Consumer L0: one QS/O accumulator and four 16 KiB B slots.
+constexpr uint32_t kL0BHalfSlotBytes = 16 * 1024;
+constexpr uint32_t kL0C1Bytes = 32 * 1024;
+constexpr uint32_t kL0CDBytes = 64 * 1024;
+constexpr uint32_t kL0CQs0Bytes = 128 * 1024;
+static_assert(kL0CQs0Bytes + kBt * kDim * sizeof(float) <= 256 * 1024);
+
+} // namespace GdnFwd32
 
 #endif // CHUNK_GATED_DELTA_RULE_FWD_GDN_COMMON_H

@@ -5,7 +5,7 @@
 #include "chunk_gated_delta_rule_fwd_arch35_struct.h"
 #include "ho_pipeline_context.h"
 #include "chunk_gated_delta_rule_fwd_chunk_64_pipeline.h"
-#include "chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32.h"
+#include "chunk_gated_delta_rule_fwd_chunk_32_pipeline.h"
 #include "chunk_gated_delta_rule_fwd_arch35_tiling_key.h"
 #include <type_traits>
 
@@ -475,6 +475,59 @@ __aicore__ inline void RunPhase6(
 } // namespace
 } // namespace GDN
 
+namespace GdnFwd32 {
+// Keep each loop in its own function to bound the instruction footprint of the selected path.
+// MIX links AIC and AIV into one image, so kAic must distinguish their out-of-line symbols.
+template <bool kAic, bool kSparse, bool kFastInfer, typename... Ptr>
+__attribute__((noinline)) __aicore__ uint32_t RunStage(
+    const ChunkGatedDeltaRuleFwd32TilingData &td, uint32_t prefixOrPosted, Ptr... tensors)
+{
+    Kernel<kFastInfer> op;
+    op.template Init<kSparse>(tensors..., td);
+    if constexpr (kSparse) {
+        op.ProcessSparse(prefixOrPosted);
+        return 0U;
+    } else {
+        return op.Process(prefixOrPosted);
+    }
+}
+
+template <bool kAic, typename... Ptr>
+__aicore__ inline void Dispatch(const ChunkGatedDeltaRuleFwd32TilingData &td, Ptr... tensors)
+{
+    const bool fastInfer = td.stateVFirst == 0U && td.allowNegEigval == 0U && (td.seqNum & 0xe0000000U) == 0U;
+    uint32_t posted = 0U;
+    if (td.regularTasks != 0U) {
+        const uint32_t prefix = td.sparseTasks != 0U ? td.regularTasks : 0U;
+        if (prefix == 0U && fastInfer && (td.seqNum & 0x10000000U) == 0U) {
+            RunStage<kAic, false, true>(td, 0U, tensors...);
+        } else {
+            posted = RunStage<kAic, false, false>(td, prefix, tensors...);
+        }
+    }
+    if (td.sparseTasks == 0U) {
+        return;
+    }
+    if (td.regularTasks != 0U) {
+        // Finish ordinary GM stores before reusing UB for the sparse tail.
+        if ASCEND_IS_AIV {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(0);
+        }
+    }
+    // Sparse inference permits beta_eff export and requires an empty initial state.
+    if (fastInfer && td.hasInitial == 0U) {
+        Kernel<true> op;
+        op.Init<true>(tensors..., td);
+        op.ProcessSparse(posted);
+    } else {
+        RunStage<kAic, true, false>(td, posted, tensors...);
+    }
+}
+} // namespace GdnFwd32
+
 template <int D_T_Q, int ROUTE>
 __global__ __aicore__ void chunk_gated_delta_rule_fwd(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR a_storage, GM_ADDR raw_g,
@@ -500,41 +553,15 @@ __global__ __aicore__ void chunk_gated_delta_rule_fwd(
                 q_hat, k_hat, q_rstd, k_rstd, beta_eff, h, o, initial_state, final_state,
                 workspace, fusedTiling);
         }
-    } else if constexpr (ROUTE == 32 || ROUTE == 34) {
-        GET_TILING_DATA_WITH_STRUCT(
-            ChunkGatedDeltaRuleFwd32TilingData, chunk32Tiling, tiling);
-        if constexpr (ROUTE == 34) {
-            if (GdnFwd32::JoinGeneralPadding(chunk32Tiling.taskNum, chunk32Tiling.maxChunks)) {
-                return;
-            }
-        }
-        const bool fastInfer = chunk32Tiling.stateVFirst == 0 && chunk32Tiling.allowNegEigval == 0 &&
-                               (chunk32Tiling.seqNum & 0xf0000000u) == 0;
-        const bool betaOnly = chunk32Tiling.pipeline != 0 && chunk32Tiling.stateVFirst == 0 &&
-                              chunk32Tiling.allowNegEigval == 0 && (chunk32Tiling.seqNum & 0xf0000000u) == 0x10000000u;
-        if (fastInfer || betaOnly) {
-            GdnFwd32::Kernel<true> op;
-            op.Init(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
-                    o, final_state, g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff,
-                    workspace, chunk32Tiling);
-            op.Process();
+    } else if constexpr (ROUTE == 32) {
+        GET_TILING_DATA_WITH_STRUCT(ChunkGatedDeltaRuleFwd32TilingData, td, tiling);
+        if ASCEND_IS_AIC {
+            GdnFwd32::Dispatch<true>(td, q, k, v, raw_g, a_storage, initial_state, cu_seqlens, o, final_state,
+                                       g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff, workspace);
         } else {
-            GdnFwd32::Kernel<false> op;
-            op.Init(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
-                    o, final_state, g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff,
-                    workspace, chunk32Tiling);
-            op.Process();
+            GdnFwd32::Dispatch<false>(td, q, k, v, raw_g, a_storage, initial_state, cu_seqlens, o, final_state,
+                                       g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff, workspace);
         }
-#if FLA_GDN_CHUNK32_FIXPIPE_DECAY
-    } else if constexpr (ROUTE == 33) {
-        GET_TILING_DATA_WITH_STRUCT(
-            ChunkGatedDeltaRuleFwd32TilingData, chunk32Tiling, tiling);
-        GdnFwd32::Kernel<true> op;
-        op.Init(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
-                o, final_state, g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff,
-                workspace, chunk32Tiling);
-        op.ProcessAlignedStream();
-#endif
     } else if constexpr (ROUTE == 1) {
         GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes128>(
             q, k, v, beta, raw_g, gk, initial_state, cu_seqlens, chunk_indices,

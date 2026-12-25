@@ -132,6 +132,6 @@ ACLNN 返回码：
 
 - 公开 `torch_custom` 十元组与 `aclnnChunkGatedDeltaRuleFwd` ABI 相对 main 不变；本路径只追加
   `fused_prepare`、`output_a`、`use_qk_l2norm` 内部属性。ACLNN 以 `betaEffOutOptional` 是否非空决定是否计算 sigmoid。
-- chunk32 使用 main 的实现；Phase6 的 key 1/2/301 及其 workspace 布局不变。
+- chunk32 的低并行场景共用 Stream 流水，调度见[设计说明](design.md#3-chunk32-调度)。Phase6 的 key 1/2/301 及其 workspace 布局不变。
 - A2/A3 的 `arch22` 实现相对 main 无差异；A6 行为不变。
 - 所有不匹配融合选择条件的调用保留既有 prepare/H/O 或 Phase6 分派与校验。
